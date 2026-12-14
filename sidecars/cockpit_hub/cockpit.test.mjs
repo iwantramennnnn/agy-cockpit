@@ -1,0 +1,495 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+import {
+  evaluateAutoCompactGuard,
+  getCompiledRuntimeBundle,
+  inspectQueuedItemIsCompact,
+  parseLsofListeningPorts,
+  resolveDevToolsPortCandidates,
+} from './cdp_injector.mjs';
+import {
+  buildMacCliProxySh,
+  buildMacNoTunLauncherSh,
+  buildMacNoTunRelaunchScript,
+  createNoTunBridge,
+  detectActiveTunAdapter,
+  detectRunningProcessProxy,
+  normalizeProxyUrl,
+  NOTUN_APP_NAME,
+  parseMacScutilProxy,
+  parseProxyHostPort,
+  verifyLoopbackImmunity,
+} from './no_tun.mjs';
+import { buildMacRelaunchScript, scheduleRelaunchWithCdp } from './server.mjs';
+import { createSettingsStore, DEFAULT_SETTINGS, sanitizeSettings } from './settings.mjs';
+import { createSidecarHtml, createSidecarScript } from './sidecar_ui.mjs';
+import {
+  computeDecodeSpeed,
+  createTelemetryEngine,
+  estimateRequestCostUsd,
+  formatToolStepLabel,
+  parseQuotaGroups,
+} from './telemetry.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = join(HERE, '..', '..');
+
+// ---------------- Protobuf Encoding Helpers for Synthetic SQLite Tests ----------------
+function encodeVarint(n) {
+  const out = [];
+  let v = BigInt(n);
+  while (v > 0x7fn) {
+    out.push(Number((v & 0x7fn) | 0x80n));
+    v >>= 7n;
+  }
+  out.push(Number(v));
+  return Buffer.from(out);
+}
+function pbVarint(fn, val) {
+  return Buffer.concat([encodeVarint((fn << 3) | 0), encodeVarint(val)]);
+}
+function pbBytes(fn, buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf), 'utf8');
+  return Buffer.concat([encodeVarint((fn << 3) | 2), encodeVarint(b.length), b]);
+}
+function makeTimestampPb(sec) {
+  return pbVarint(1, sec);
+}
+function makeDurationPb(sec) {
+  const whole = Math.floor(sec);
+  const nanos = Math.round((sec - whole) * 1e9);
+  return Buffer.concat([pbVarint(1, whole), pbVarint(2, nanos)]);
+}
+function makeGenMetaPb({ stepIdx, uncachedIn, cachedIn, totalOut, thinkTokens, ttftSec, streamSec, maxCtx = 200000, displayName = 'Gemini 4 Neon (XHigh)', modelId = 'gemini-4-neon-xhigh' }) {
+  const usage = Buffer.concat([
+    pbVarint(2, uncachedIn),
+    pbVarint(3, totalOut),
+    pbVarint(5, cachedIn),
+    pbVarint(9, thinkTokens),
+    pbVarint(10, Math.max(0, totalOut - thinkTokens)),
+  ]);
+  const m10 = pbVarint(4, maxCtx);
+  const m9 = pbBytes(10, m10);
+  const m1 = Buffer.concat([
+    pbBytes(4, usage),
+    pbBytes(9, m9),
+    pbBytes(11, makeDurationPb(ttftSec)),
+    pbBytes(12, makeDurationPb(streamSec)),
+    pbBytes(19, modelId),
+    pbBytes(21, displayName),
+  ]);
+  return Buffer.concat([pbBytes(1, m1), pbVarint(2, stepIdx)]);
+}
+function makeToolMetaPb(name, argsObj, sec) {
+  const inner = Buffer.concat([pbBytes(2, name), pbBytes(3, JSON.stringify(argsObj))]);
+  return Buffer.concat([pbBytes(1, makeTimestampPb(sec)), pbBytes(8, makeTimestampPb(sec + 1)), pbBytes(15, inner)]);
+}
+function makeThoughtPayloadPb(thought, reply = '') {
+  const f20 = Buffer.concat([
+    thought ? pbBytes(3, thought) : Buffer.alloc(0),
+    reply ? pbBytes(8, reply) : Buffer.alloc(0),
+  ]);
+  return pbBytes(20, f20);
+}
+
+// ---------------- 1. English-Only & Bundle Compilation Guardrails ----------------
+test('Zero CJK characters and zero AI emojis anywhere in AGY Cockpit source or manifest', () => {
+  const cjkRe = /[\u4e00-\u9fff\u3400-\u4dbf]/;
+  const emojiRe = /[\u{1F300}-\u{1FAFF}\u2600-\u26FF\u2700-\u27BF]/u;
+  const files = [
+    join(PLUGIN_ROOT, 'plugin.json'),
+    join(HERE, 'sidecar.json'),
+    ...readdirSync(HERE).filter(f => f.endsWith('.mjs') && f !== 'cockpit.test.mjs').map(f => join(HERE, f)),
+  ];
+  for (const f of files) {
+    const content = readFileSync(f, 'utf8');
+    assert.equal(cjkRe.test(content), false, `Unexpected CJK character found in ${f}`);
+    assert.equal(emojiRe.test(content), false, `Unexpected emoji character found in ${f}`);
+  }
+});
+
+test('Compiled browser runtime bundle parses cleanly in V8, flows particles rightwards, and stays under 115 KB', () => {
+  const bundle = getCompiledRuntimeBundle(12345);
+  assert.ok(bundle.hash.length === 16);
+  assert.ok(bundle.rawBytes < 115_000, `Expected runtime bundle < 115 KB, got ${bundle.rawBytes} bytes`);
+  const code = bundle.buildCode(DEFAULT_SETTINGS);
+  assert.match(code, /flowRight\s*\{\s*from\s*\{\s*transform:\s*translate3d\(-50%,\s*0,\s*0\)/);
+  // Compile with V8 to verify zero syntax errors
+  new vm.Script(code, { filename: 'page_runtime_bundle.js' });
+  // Second call returns cached object instantly (same reference)
+  assert.strictEqual(getCompiledRuntimeBundle(12345), bundle);
+});
+
+test('Sidecar HTML & JS script compile cleanly, load preload.js, and authenticate POST calls', () => {
+  const html = createSidecarHtml();
+  const js = createSidecarScript();
+  assert.match(html, /AGY Cockpit/);
+  assert.match(html, /Relaunch with debug port/);
+  assert.match(html, /<script src="\/preload\.js"><\/script>/);
+  // Guardrail: never define bare shadcn token names (--muted, --card, --border) that preload.js overwrites!
+  assert.doesNotMatch(html.replace(/\/\*[\s\S]*?\*\//g, ''), /(?:^|[\s{;])--(?:muted|card|border|background|foreground)\s*:/m);
+  assert.match(html, /data-key="actionNeededEnabled"/);
+  assert.match(html, /data-key="hideArchiveButton"/);
+  assert.match(js, /window\.sidecar\.fetch/);
+  assert.match(js, /x-sidecar-token/);
+  assert.match(js, /esc\(g\.name\)/);
+  new vm.Script(js, { filename: 'sidecar_app.js' });
+});
+
+// ---------------- 2. Settings Store ----------------
+test('Settings store persists atomically, sanitizes types, and clamps autoCompactThreshold', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cockpit-settings-'));
+  try {
+    const fp = join(dir, 'settings.json');
+    const store = createSettingsStore(fp);
+    assert.deepEqual(store.read(), DEFAULT_SETTINGS);
+    const updated = store.update({
+      autoCompactThreshold: 120,
+      autoCompactEnabled: true,
+      monitorEnabled: false,
+      hideArchiveButton: true,
+      actionNeededEnabled: true,
+      actionNeededIds: ['abc-1234', 'abc-1234', 'bad id!;<script>', 'def_5678'],
+    });
+    assert.equal(updated.autoCompactThreshold, 95);
+    assert.equal(updated.autoCompactEnabled, true);
+    assert.equal(updated.monitorEnabled, false);
+    assert.equal(updated.hideArchiveButton, true);
+    assert.deepEqual(updated.actionNeededIds, ['abc-1234', 'def_5678']);
+    updated.actionNeededIds.push('mutated');
+    assert.deepEqual(store.read().actionNeededIds, ['abc-1234', 'def_5678']);
+    const clampedLow = sanitizeSettings({ autoCompactThreshold: 5 });
+    assert.equal(clampedLow.autoCompactThreshold, 40);
+    // Fresh instance reads persisted JSON
+    const store2 = createSettingsStore(fp);
+    assert.equal(store2.read().autoCompactThreshold, 95);
+    assert.equal(store2.read().monitorEnabled, false);
+    assert.equal(store2.read().hideArchiveButton, true);
+    assert.deepEqual(store2.read().actionNeededIds, ['abc-1234', 'def_5678']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------- 3. Telemetry Pure Helpers ----------------
+test('computeDecodeSpeed filters short bursts and buffered anomalies accurately', () => {
+  assert.equal(computeDecodeSpeed({ totalOut: 30, ttft: 1.0, streaming: 1.0 }).speed, null);
+  assert.equal(computeDecodeSpeed({ totalOut: 200, ttft: 1.0, streaming: 0.1 }).speed, null);
+  assert.equal(computeDecodeSpeed({ totalOut: 5000, ttft: 1.0, streaming: 1.0 }).speed, null);
+  const ok = computeDecodeSpeed({ totalOut: 400, ttft: 1.5, streaming: 4.0 });
+  assert.equal(ok.speed, 100);
+  assert.equal(ok.e2eSpeed, 72.7);
+});
+
+test('parseQuotaGroups & formatToolStepLabel produce clean English labels', () => {
+  const groups = parseQuotaGroups({
+    groups: [{
+      displayName: 'Gemini Models',
+      buckets: [
+        { window: 'weekly', remainingFraction: 0.85, resetTime: '2026-12-20T00:00:00Z' },
+        { window: '5h', remainingFraction: 0.62, resetTime: '2026-12-13T12:00:00Z' },
+      ],
+    }],
+  });
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].windows[0].label, '5-Hour');
+  assert.equal(groups[0].windows[1].label, 'Weekly');
+
+  const rf = formatToolStepLabel({ name: 'read_file', targetPath: '/a/b/server.mjs' });
+  assert.equal(rf.label, 'Reading server.mjs');
+  assert.equal(rf.kind, 'file');
+  assert.equal(formatToolStepLabel({ name: 'edit_file', targetPath: '/a/b/ui.mjs' }).label, 'Editing ui.mjs');
+  assert.equal(formatToolStepLabel({ name: 'run_command', command: 'git' }).label, 'Running git');
+
+  const cost = estimateRequestCostUsd({ modelDisplayName: 'Gemini 4 Neon', uncachedIn: 100_000, cachedIn: 900_000, totalOut: 10_000 });
+  assert.ok(cost.totalUsd > 0 && cost.savedUsd > 0);
+});
+
+// ---------------- 4. Incremental SQLite Engine Correctness & Speed ----------------
+test('Incremental SQLite engine matches cold full-scan identically on appended rows and recovers from DB shrink', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cockpit-sqlite-'));
+  try {
+    const convDir = join(dir, 'conversations');
+    const dbPath = join(convDir, '11111111-1111-1111-1111-111111111111.db');
+    mkdtempSync(join(dir, 'dummy-'));
+    // Create conversations dir
+    const dbInit = new DatabaseSync(':memory:');
+    dbInit.close();
+    // Ensure convDir exists
+    execFileSync('mkdir', ['-p', convDir]);
+
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+    `);
+
+    const nowSec = Math.floor(Date.now() / 1000) - 600;
+    const insStep = db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)');
+    const insGen = db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)');
+
+    // Seed 400 steps (mix of user turns, thoughts, and tool calls) + 50 gen_metadata rows
+    db.exec('BEGIN');
+    for (let i = 0; i < 400; i++) {
+      const sec = nowSec + i;
+      if (i % 40 === 0) {
+        insStep.run(i, 14, 3, pbBytes(1, makeTimestampPb(sec)), null);
+      } else if (i % 2 === 0) {
+        insStep.run(i, 15, 3, pbBytes(1, makeTimestampPb(sec)), makeThoughtPayloadPb(`Reasoning step ${i}`, i % 40 === 38 ? `Done ${i}` : ''));
+      } else {
+        insStep.run(i, 132, 3, makeToolMetaPb('read_file', { Path: `/repo/file_${i}.mjs` }, sec), null);
+      }
+    }
+    for (let g = 0; g < 50; g++) {
+      insGen.run(g, makeGenMetaPb({
+        stepIdx: g * 8,
+        uncachedIn: 2000,
+        cachedIn: 40000 + g * 500,
+        totalOut: 400,
+        thinkTokens: 150,
+        ttftSec: 1.2,
+        streamSec: 4.0,
+      }));
+    }
+    db.exec('COMMIT');
+
+    const incEngine = createTelemetryEngine({ conversationDirs: [convDir], daemonDirs: [] });
+    const first = incEngine.inspectDbFile(dbPath, { includeActivity: true });
+    assert.equal(first.totalSteps, 400);
+    assert.equal(first.requestCount, 50);
+    assert.equal(first.speedTokPerSec, 100);
+
+    // Append a live running user turn + active thinking step + running tool call + new gen_metadata row
+    const liveSec = Math.floor(Date.now() / 1000);
+    db.exec('BEGIN');
+    insStep.run(400, 14, 3, pbBytes(1, makeTimestampPb(liveSec)), null);
+    insStep.run(401, 15, 3, pbBytes(1, makeTimestampPb(liveSec + 1)), makeThoughtPayloadPb('Inspecting incremental delta path carefully'));
+    insStep.run(402, 132, 2, makeToolMetaPb('edit_file', { Path: '/repo/page_runtime.mjs' }, liveSec + 2), null);
+    insGen.run(50, makeGenMetaPb({
+      stepIdx: 401,
+      uncachedIn: 3000,
+      cachedIn: 80000,
+      totalOut: 600,
+      thinkTokens: 200,
+      ttftSec: 0.9,
+      streamSec: 5.0,
+    }));
+    db.exec('COMMIT');
+
+    const delta = incEngine.inspectDbFile(dbPath, { includeActivity: true });
+    const coldEngine = createTelemetryEngine({ conversationDirs: [convDir], daemonDirs: [] });
+    const cold = coldEngine.inspectDbFile(dbPath, { includeActivity: true });
+
+    assert.equal(delta.totalSteps, cold.totalSteps);
+    assert.equal(delta.requestCount, cold.requestCount);
+    assert.equal(delta.usedContext, cold.usedContext);
+    assert.equal(delta.speedTokPerSec, cold.speedTokPerSec);
+    assert.equal(delta.activity.running, true);
+    assert.equal(delta.activity.phase, 'tool');
+    assert.equal(delta.activity.activeTool.label, 'Editing page_runtime.mjs');
+    assert.equal(delta.activity.thoughtText, 'Inspecting incremental delta path carefully');
+
+    // Now finish running step 402 (status 2 -> 3) and verify openStepIndices re-queries it cleanly!
+    db.prepare('UPDATE steps SET status = 3 WHERE idx = 402').run();
+    const afterFinish = incEngine.inspectDbFile(dbPath, { includeActivity: true });
+    assert.equal(afterFinish.activity.running, false);
+    assert.equal(afterFinish.activity.phase, 'idle');
+
+    // Dashboard memoization & todaySummary consistency
+    const dash1 = incEngine.getUsageDashboard();
+    const dash2 = incEngine.getUsageDashboard();
+    assert.strictEqual(dash1, dash2, 'Dashboard should return memoized object when DBs unchanged');
+    const todaySum = incEngine.getTodaySummary();
+    assert.equal(todaySum.requests, dash1.totals.today.requests);
+    assert.equal(todaySum.tokens, dash1.totals.today.tokens);
+    assert.equal(todaySum.costUsd, dash1.totals.today.costUsd);
+
+    // Shrink DB test: delete half the rows and verify full rescan recovers accurately
+    db.prepare('DELETE FROM steps WHERE idx >= 200').run();
+    const afterShrink = incEngine.inspectDbFile(dbPath, { includeActivity: true });
+    assert.equal(afterShrink.totalSteps, 200);
+
+    incEngine.close();
+    coldEngine.close();
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------- 5. Auto-Compact 4-Layer Safety Guard ----------------
+test('evaluateAutoCompactGuard enforces all 4 subagent/queue/cooldown safety layers', () => {
+  const baseCtrl = { isRunning: false, hasQueuedCompact: false, queuedCount: 0, hasActiveBackgroundWork: false };
+  const baseCtx = { conversationId: 'c1', contextPct: 85, requestCount: 10, completedCompactCount: 1, hasPendingCompact: false, compacted: false, activity: { running: false } };
+
+  assert.equal(evaluateAutoCompactGuard({ threshold: 80, context: baseCtx, control: baseCtrl, activeConversationId: 'c1' }).allow, true);
+  assert.equal(evaluateAutoCompactGuard({ threshold: 80, context: baseCtx, control: { ...baseCtrl, isRunning: true } }).reason, 'agent-running');
+  assert.equal(evaluateAutoCompactGuard({ threshold: 80, context: baseCtx, control: { ...baseCtrl, hasQueuedCompact: true } }).reason, 'queued-compact-exists');
+  assert.equal(evaluateAutoCompactGuard({ threshold: 80, context: baseCtx, control: { ...baseCtrl, queuedCount: 1 } }).reason, 'queued-messages-pending');
+  assert.equal(evaluateAutoCompactGuard({ threshold: 80, context: baseCtx, control: { ...baseCtrl, hasActiveBackgroundWork: true } }).reason, 'background-work-active');
+  assert.equal(evaluateAutoCompactGuard({ threshold: 80, context: { ...baseCtx, hasPendingCompact: true }, control: baseCtrl }).reason, 'pending-compact-step');
+  assert.equal(evaluateAutoCompactGuard({ threshold: 80, context: { ...baseCtx, activity: { running: true } }, control: baseCtrl }).reason, 'telemetry-step-running');
+  assert.equal(evaluateAutoCompactGuard({ threshold: 80, context: { ...baseCtx, contextPct: 79 }, control: baseCtrl }).reason, 'below-threshold');
+  assert.equal(
+    evaluateAutoCompactGuard({
+      threshold: 80,
+      context: baseCtx,
+      control: baseCtrl,
+      prevRecord: { at: Date.now() - 120_000, reqCount: 8, completedCompactCount: 1 },
+    }).reason,
+    'awaiting-previous-compact-completion',
+  );
+  assert.equal(inspectQueuedItemIsCompact('/compact'), true);
+  assert.equal(inspectQueuedItemIsCompact({ step: { items: [{ chunk: { case: 'item', value: { scopeItem: { case: 'slashCommand', value: { info: { name: 'compact' } } } } } }] } }), true);
+  assert.equal(inspectQueuedItemIsCompact('hello world'), false);
+});
+
+// ---------------- 6. macOS CDP Discovery & Fixed Relauncher ----------------
+test('CDP lsof port parsing and macOS launchctl relaunch script are valid', async () => {
+  const ports = parseLsofListeningPorts('Antigravi 123 user 45u IPv4 0x1 0t0 TCP 127.0.0.1:59211 (LISTEN)\nAntigravi 123 user 46u IPv4 0x2 0t0 TCP 127.0.0.1:59211 (LISTEN)');
+  assert.deepEqual(ports, ['59211']);
+  const cands = resolveDevToolsPortCandidates({ platform: 'darwin', existsImpl: () => false });
+  assert.match(cands.fallbackFile, /Application Support\/Antigravity\/DevToolsActivePort$/);
+
+  const dir = mkdtempSync(join(tmpdir(), 'cockpit-relaunch-'));
+  try {
+    const script = buildMacRelaunchScript('com.agycockpit.test');
+    assert.match(script, /open -a Antigravity --args --remote-debugging-port=0 --remote-debugging-address=127\.0\.0\.1/);
+    const sp = join(dir, 'check.sh');
+    writeFileSync(sp, script, 'utf8');
+    // Validate bash syntax without executing it!
+    execFileSync('/bin/bash', ['-n', sp]);
+
+    const calls = [];
+    const res = await scheduleRelaunchWithCdp({
+      platform: 'darwin',
+      configDir: dir,
+      execFileImpl: async (bin, args) => { calls.push([bin, ...args]); return { stdout: '', stderr: '' }; },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.method, 'launchctl');
+    assert.ok(calls.some(c => c[0] === '/bin/launchctl' && c[1] === 'submit'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------- 7. macOS No-TUN Proxy Bridge, Icon, Safety Net & Loopback ----------------
+test('No-TUN proxy parser rejects shell injection, parses scutil output, and detects TUN adapters accurately', () => {
+  assert.equal(normalizeProxyUrl('127.0.0.1:7897'), 'http://127.0.0.1:7897');
+  assert.equal(normalizeProxyUrl('socks://127.0.0.1:10808'), 'socks5://127.0.0.1:10808');
+  assert.equal(normalizeProxyUrl('http://127.0.0.1:7897; rm -rf /'), '');
+  assert.equal(normalizeProxyUrl('http://127.0.0.1:7897`whoami`'), '');
+  assert.equal(normalizeProxyUrl('http://127.0.0.1:99999'), '');
+  assert.equal(parseProxyHostPort('http://u:p@127.0.0.1:7897')?.auth, 'u:p');
+
+  const httpsScutil = parseMacScutilProxy(`
+    <dictionary> {
+      HTTPEnable : 1
+      HTTPProxy : 127.0.0.1
+      HTTPPort : 7897
+      HTTPSEnable : 1
+      HTTPSProxy : 127.0.0.1
+      HTTPSPort : 7897
+    }`);
+  assert.equal(httpsScutil.enabled, true);
+  assert.equal(httpsScutil.url, 'http://127.0.0.1:7897');
+  assert.equal(httpsScutil.pacEnabled, false);
+
+  const pacScutil = parseMacScutilProxy(`
+    <dictionary> {
+      ProxyAutoConfigEnable : 1
+      ProxyAutoConfigURLString : http://127.0.0.1:6152/proxy.pac
+    }`);
+  assert.equal(pacScutil.enabled, false);
+  assert.equal(pacScutil.pacEnabled, true);
+  assert.match(pacScutil.pacUrl, /proxy\.pac$/);
+
+  const idleMac = detectActiveTunAdapter({
+    en0: [{ address: '192.168.1.5', family: 'IPv4', internal: false }],
+    utun0: [{ address: 'fe80::1', family: 'IPv6', internal: false }],
+    utun1: [{ address: '169.254.1.2', family: 'IPv4', internal: false }],
+  });
+  assert.equal(idleMac.active, false);
+
+  const fakeIpTun = detectActiveTunAdapter({
+    utun4: [{ address: '198.18.0.1', family: 'IPv4', internal: false }],
+  });
+  assert.equal(fakeIpTun.active, true);
+
+  assert.equal(detectRunningProcessProxy({}).injected, false);
+  assert.equal(detectRunningProcessProxy({ HTTPS_PROXY: 'http://127.0.0.1:7897', NODE_USE_ENV_PROXY: '1', AGY_COCKPIT_NOTUN: '1' }).launchedByNoTun, true);
+});
+
+test('No-TUN shell scripts pass bash -n, bundle generates distinct AppIcon.icns, and safety net toggles cleanly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cockpit-notun-'));
+  try {
+    const appsDir = join(dir, 'Applications');
+    const desktopDir = join(dir, 'Desktop');
+    const cfgDir = join(dir, 'cfg');
+
+    const relaunchNoTunScript = buildMacNoTunRelaunchScript({ mode: 'notun', appPath: join(appsDir, NOTUN_APP_NAME), launcherShPath: join(cfgDir, 'notun', 'launch_notun.sh') });
+    assert.match(relaunchNoTunScript, /\/usr\/bin\/open -n /);
+    for (const [name, content] of [
+      ['launch_notun.sh', buildMacNoTunLauncherSh()],
+      ['agy-proxy.sh', buildMacCliProxySh()],
+      ['relaunch_notun.sh', relaunchNoTunScript],
+      ['relaunch_direct.sh', buildMacNoTunRelaunchScript({ mode: 'direct' })],
+    ]) {
+      const p = join(dir, name);
+      writeFileSync(p, content, 'utf8');
+      execFileSync('/bin/bash', ['-n', p]);
+    }
+
+    let curSettings = { ...DEFAULT_SETTINGS, noTunEnabled: false };
+    const bridge = createNoTunBridge({
+      configDir: cfgDir,
+      appsDir,
+      desktopDir,
+      getSettings: () => curSettings,
+    });
+
+    // When disabled, safety net stays quiet
+    assert.equal(bridge.getSafetyNetSignal().needsRelaunch, false);
+
+    // Enable No-TUN -> builds Antigravity (No-TUN).app with distinct NO-TUN badge icon
+    curSettings = { ...curSettings, noTunEnabled: true, noTunDesktopShortcut: false };
+    const enabledRes = await bridge.applySettings(curSettings);
+    assert.equal(enabledRes.ok, true);
+    const appPath = join(appsDir, NOTUN_APP_NAME);
+    const plist = readFileSync(join(appPath, 'Contents', 'Info.plist'), 'utf8');
+    assert.match(plist, /Antigravity \(No-TUN\)/);
+    assert.match(plist, /<key>LSUIElement<\/key><true\/>/);
+    assert.match(plist, /<key>CFBundleIconFile<\/key><string>AppIcon<\/string>/);
+    const icnsBuf = readFileSync(join(appPath, 'Contents', 'Resources', 'AppIcon.icns'));
+    assert.equal(icnsBuf.slice(0, 4).toString('ascii'), 'icns');
+
+    // Safety net fires if No-TUN is enabled while running process lacks HTTPS_PROXY
+    const expectedNeeds = !detectRunningProcessProxy().injected;
+    assert.equal(bridge.getSafetyNetSignal().needsRelaunch, expectedNeeds);
+
+    // Cached repeat getStatus returns identical reference in <1ms
+    const st1 = await bridge.getStatus({ force: true });
+    const st2 = await bridge.getStatus({ force: false });
+    assert.strictEqual(st1, st2);
+
+    // Disable No-TUN -> removes launcher app cleanly
+    curSettings = { ...curSettings, noTunEnabled: false };
+    const disabledRes = await bridge.applySettings(curSettings);
+    assert.equal(disabledRes.status.appInstalled, false);
+
+    // Verify loopback immunity directly
+    const lb = await verifyLoopbackImmunity();
+    assert.equal(lb.ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

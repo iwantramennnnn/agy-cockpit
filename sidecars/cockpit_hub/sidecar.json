@@ -1,0 +1,20 @@
+{
+  "command": "node",
+  "args": [
+    "server.mjs"
+  ],
+  "display_name": "AGY Cockpit",
+  "description": "Ultra-fast English-native Monitor dashboard, Model Effort & 2x Orchestrator bar, subagent-safe Auto-Compact, and Live Thought Process & Tool Heartbeat for Antigravity Desktop.",
+  "has_web_ui": true,
+  "restart_policy": "always",
+  "ui_config": {
+    "display_name": "AGY Cockpit",
+    "views": [
+      {
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "path": "/",
+        "title": "AGY Cockpit"
+      }
+    ]
+  }
+}
