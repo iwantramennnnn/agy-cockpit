@@ -325,6 +325,55 @@ test('Incremental SQLite engine matches cold full-scan identically on appended r
   }
 });
 
+test('Terminated, INVALID(4), WAITING(9), and >8 parallel long-horizon open steps never stick activity.running', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = mkdtempSync(join(tmpdir(), 'cockpit-stuck-'));
+  const convDir = dir;
+  const dbPath = join(convDir, 'longrun.db');
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+    `);
+    const ins = db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const engine = createTelemetryEngine({ conversationDirs: [convDir], daemonDirs: [] });
+
+    // 1. User turn + 12 simultaneous open steps (> old 8-step cap!) including GENERATING(8)
+    ins.run(1, 14, 3, pbBytes(1, makeTimestampPb(nowSec - 20)), Buffer.alloc(0));
+    for (let i = 2; i <= 12; i++) {
+      ins.run(i, 132, 2, makeToolMetaPb('run_command', { CommandLine: `echo ${i}` }, nowSec - 15), Buffer.alloc(0));
+    }
+    ins.run(13, 15, 8, pbBytes(1, makeTimestampPb(nowSec - 10)), makeThoughtPayloadPb('Long horizon reasoning'));
+    const midRun = engine.inspectDbFile(dbPath, { keepWarm: true });
+    assert.equal(midRun.activity.running, true);
+
+    // 2. Terminate / finish all 12 steps using mixed terminal statuses: DONE(3), INVALID(4), CANCELED(6), WAITING(9), INTERRUPTED(12), and delete one
+    db.prepare('UPDATE steps SET status = 3 WHERE idx BETWEEN 2 AND 5').run();
+    db.prepare('UPDATE steps SET status = 4 WHERE idx IN (6, 7)').run();
+    db.prepare('UPDATE steps SET status = 6 WHERE idx IN (8, 9)').run();
+    db.prepare('UPDATE steps SET status = 9 WHERE idx = 10').run();
+    db.prepare('UPDATE steps SET status = 12 WHERE idx = 11').run();
+    db.prepare('DELETE FROM steps WHERE idx = 12').run();
+    db.prepare('UPDATE steps SET status = 6 WHERE idx = 13').run();
+    const afterTerm = engine.inspectDbFile(dbPath, { keepWarm: true });
+    assert.equal(afterTerm.activity.running, false);
+    assert.equal(afterTerm.activity.phase, 'idle');
+
+    // 3. New user turn with zero model steps >25s old must NOT stay stuck in 'connecting'
+    ins.run(20, 14, 3, pbBytes(1, makeTimestampPb(nowSec - 40)), Buffer.alloc(0));
+    const staleEmpty = engine.inspectDbFile(dbPath, { keepWarm: true });
+    assert.equal(staleEmpty.activity.running, false);
+    assert.equal(staleEmpty.activity.phase, 'idle');
+
+    engine.close();
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------- 5. Auto-Compact 4-Layer Safety Guard ----------------
 test('evaluateAutoCompactGuard enforces all 4 subagent/queue/cooldown safety layers', () => {
   const baseCtrl = { isRunning: false, hasQueuedCompact: false, queuedCount: 0, hasActiveBackgroundWork: false };

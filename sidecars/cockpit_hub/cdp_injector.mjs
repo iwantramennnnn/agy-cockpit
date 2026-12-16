@@ -264,6 +264,7 @@ const minifyCssLiteral = css => css
   .map((part, i) => (i % 2 === 1 ? part : part
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\s*\n\s*/g, ' ')
+    .replace(/\s{2,}/g, ' ')
     .replace(/\s*([{}:;,>])\s*/g, '$1')
     .replace(/;}/g, '}')))
   .join('')
@@ -271,11 +272,15 @@ const minifyCssLiteral = css => css
 
 const compactRuntimeSource = src => src
   .replace(/^\s*export\s+function\s+installCockpitRuntime/m, 'function installCockpitRuntime')
+  .replace(/const nativeTokensCss = dark => `([\s\S]*?)`;/, (_, css) => `const nativeTokensCss=dark=>\`${minifyCssLiteral(css)}\`;`)
+  .replace(/style\.textContent = `([\s\S]*?)`;/g, (_, css) => `style.textContent=\`${minifyCssLiteral(css)}\`;`)
   .replace(/<style>([\s\S]*?)<\/style>/g, (_, css) => `<style>${minifyCssLiteral(css)}</style>`)
+  .replace(/^\s*\/\*[\s\S]*?\*\/\s*$/gm, '')
   .split('\n')
   .map(l => l.trim())
   .filter(l => l && !l.startsWith('//') && !/^\/\*.*\*\/$/.test(l))
-  .join('\n');
+  .join('\n')
+  .replace(/>\n</g, '><');
 
 export function getCompiledRuntimeBundle(owner = INSTANCE_TS) {
   const now = Date.now();

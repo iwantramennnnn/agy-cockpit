@@ -1468,6 +1468,9 @@ export function installCockpitRuntime(
   let thoughtExpanded = false;
   let workingSinceMs = 0;
   let lastThoughtTurnEl = null;
+  let dismissedTurnEl = null;
+  let cancelledTurnEl = null;
+  let cancelSuppressUntil = 0;
   let lastStepsSig = '';
 
   const disposeThought = () => {
@@ -1479,6 +1482,16 @@ export function installCockpitRuntime(
     lastThoughtTurnEl = null;
     lastStepsSig = '';
   };
+
+  const onCancelBtnClick = ev => {
+    if (disposed) return;
+    if (ev.target?.closest?.('button[data-testid="input-cancel-button"]')) {
+      cancelledTurnEl = lastThoughtTurnEl || findWorkingTurn().el;
+      cancelSuppressUntil = Date.now() + 2500;
+      disposeThought();
+    }
+  };
+  window.addEventListener('click', onCancelBtnClick, true);
 
   const findWorkingTurn = () => {
     const list = document.querySelectorAll('[data-testid="agent-response"]');
@@ -1531,6 +1544,8 @@ export function installCockpitRuntime(
           display: inline-flex; align-items: center; gap: 3px;
         }
         .lk:hover { color: var(--c-fg); background: var(--c-hover); }
+        .xbtn { border: 0; background: transparent; color: var(--c-fg-muted); cursor: pointer; padding: 2px; border-radius: 4px; display: inline-flex; align-items: center; }
+        .xbtn:hover { color: var(--c-fg); background: var(--c-hover); }
         .hide { display: none !important; }
       </style>
       <div class="card">
@@ -1544,6 +1559,7 @@ export function installCockpitRuntime(
           <div class="tr">
             <span class="elap">${svgIcon('clock', 11)}<span id="elap">0s</span></span>
             <span class="hb" id="hb">Active</span>
+            <button type="button" class="xbtn" id="dismissBtn" aria-label="Hide thinking card for this turn" title="Hide for this turn">${svgIcon('close', 11)}</button>
           </div>
         </div>
         <div class="tbox"><div class="tbody" id="tbody"></div></div>
@@ -1566,6 +1582,7 @@ export function installCockpitRuntime(
       toggleBtn: shadow.getElementById('toggleBtn'),
     };
     refs.toggleBtn.onclick = () => { thoughtExpanded = !thoughtExpanded; syncThoughtCard(); };
+    shadow.getElementById('dismissBtn').onclick = () => { dismissedTurnEl = turnEl; disposeThought(); };
     shadow.getElementById('nativeBtn').onclick = () => {
       turnEl.querySelector('[data-testid="tool-group-collapsible"], [data-testid="worked-for-collapsible"]')?.click?.();
     };
@@ -1577,10 +1594,28 @@ export function installCockpitRuntime(
 
   const syncThoughtCard = () => {
     if (disposed || settings.liveThoughtEnabled === false) { disposeThought(); return; }
-    const act = live?.context?.activity || null;
     const { el: turnEl, domWorking } = findWorkingTurn();
+    const ctrl = readComposerControl();
+    // Ground truth from live Antigravity UI: if neither the turn header nor composer is running,
+    // never let a stale/terminated SQLite step keep the thinking card rolling.
+    const uiRunning = Boolean(domWorking || ctrl?.isRunning);
+    if (!uiRunning || !turnEl || !turnEl.isConnected) {
+      if (!uiRunning) dismissedTurnEl = null;
+      disposeThought();
+      return;
+    }
+    if (turnEl === dismissedTurnEl) { disposeThought(); return; }
+    if (cancelSuppressUntil && Date.now() < cancelSuppressUntil && turnEl === cancelledTurnEl) {
+      disposeThought();
+      return;
+    }
+    if (turnEl !== cancelledTurnEl) { cancelledTurnEl = null; cancelSuppressUntil = 0; }
+
+    const convId = readConversationId() || '';
+    const actRaw = live?.context?.activity || null;
+    const actMatchesConv = Boolean(actRaw && (!convId || !live?.context?.conversationId || live.context.conversationId === convId));
+    const act = actMatchesConv ? actRaw : null;
     const actRunning = Boolean(act?.running);
-    if ((!domWorking && !actRunning) || !turnEl || !turnEl.isConnected) { disposeThought(); return; }
 
     if (turnEl !== lastThoughtTurnEl) {
       lastThoughtTurnEl = turnEl;
@@ -2389,13 +2424,12 @@ export function installCockpitRuntime(
     }
   };
 
+  const ROW_SEL = '[data-testid="conversation-row-sidebar"]';
   const onSidebarMenuTrigger = ev => {
     if (disposed || settings.actionNeededEnabled === false) return;
-    const target = ev.target;
-    if (!target || typeof target.closest !== 'function') return;
-    const row = target.closest('[data-testid="conversation-row-sidebar"]');
-    if (!row) return;
-    if (ev.type === 'pointerdown' && !target.closest('[data-testid="conversation-kebab"]')) return;
+    const t = ev.target;
+    const row = t?.closest?.(ROW_SEL);
+    if (!row || (ev.type === 'pointerdown' && !t.closest('[data-testid="conversation-kebab"]'))) return;
     const cid = row.getAttribute('data-cascade-id');
     if (cid) scheduleMenuInject(cid);
   };
@@ -2420,38 +2454,34 @@ export function installCockpitRuntime(
           hostRulesEl.id = 'agy-cockpit-host-rules';
           (document.head || document.documentElement).appendChild(hostRulesEl);
         }
-        const r = '[data-testid="conversation-row-sidebar"]';
-        const act = `${r}[data-cockpit-action="1"],${r}:has([data-testid="attention-dot"])`;
-        const selAct = `${r}[data-selected="true"][data-cockpit-action="1"],${r}[data-selected="true"]:has([data-testid="attention-dot"])`;
+        const m = `${ROW_SEL}:is([data-cockpit-action="1"],:has([data-testid="attention-dot"]))`;
         const bar = dark ? '#ef4444' : '#dc2626';
-        const bg = dark ? 'rgba(239,68,68,0.14)' : 'rgba(220,38,38,0.09)';
-        const bgH = dark ? 'rgba(239,68,68,0.22)' : 'rgba(220,38,38,0.15)';
-        const rowBg = dark ? '#2a171b' : '#fae9ea';
-        const rowBgH = dark ? '#361b21' : '#f5d8da';
+        const bg = dark ? 'rgba(239,68,68,.14)' : 'rgba(220,38,38,.09)';
+        const bgH = dark ? 'rgba(239,68,68,.22)' : 'rgba(220,38,38,.15)';
+        const rBg = dark ? '#2a171b' : '#fae9ea';
+        const rBgH = dark ? '#361b21' : '#f5d8da';
         const fg = dark ? '#fca5a5' : '#b91c1c';
-        const ring = dark ? 'rgba(239,68,68,0.42)' : 'rgba(220,38,38,0.36)';
-        let css = '';
-        if (hideArch) css += '[data-testid="conversation-archive-button"]{display:none!important}';
+        const ring = dark ? 'rgba(239,68,68,.42)' : 'rgba(220,38,38,.36)';
+        let css = hideArch ? '[data-testid="conversation-archive-button"]{display:none!important}' : '';
         if (actOn) {
-          css += `${act}{background-color:${bg}!important;--row-bg:${rowBg}!important;box-shadow:inset 2px 0 0 ${bar}!important}`
-            + `${act}:hover{background-color:${bgH}!important;--row-bg:${rowBgH}!important}`
-            + `${selAct}{background-color:${bgH}!important;--row-bg:${rowBgH}!important;box-shadow:inset 2px 0 0 ${bar},inset 0 0 0 1px ${ring}!important}`
-            + `${r}[data-cockpit-action="1"] span.truncate,${r}:has([data-testid="attention-dot"]) span.truncate{color:${fg}!important;font-weight:500}`
-            + `${r}[data-cockpit-action="1"]>div:first-of-type::before{content:"";width:6px;height:6px;border-radius:50%;background:${bar};box-shadow:0 0 0 2px ${dark ? 'rgba(239,68,68,0.24)' : 'rgba(220,38,38,0.20)'};flex-shrink:0}`
-            + `${r} [data-testid="attention-dot"],${r} [data-testid="attention-dot"]>span{background-color:${bar}!important}`;
+          css += `${m}{background:${bg}!important;--row-bg:${rBg}!important;box-shadow:inset 2px 0 0 ${bar}!important}`
+            + `${m}:hover{background:${bgH}!important;--row-bg:${rBgH}!important}`
+            + `${m}[data-selected="true"]{background:${bgH}!important;--row-bg:${rBgH}!important;box-shadow:inset 2px 0 0 ${bar},inset 0 0 0 1px ${ring}!important}`
+            + `${m} span.truncate{color:${fg}!important;font-weight:500}`
+            + `${ROW_SEL}[data-cockpit-action="1"]>div:first-of-type::before{content:"";width:6px;height:6px;border-radius:50%;background:${bar};box-shadow:0 0 0 2px ${dark ? 'rgba(239,68,68,.24)' : 'rgba(220,38,38,.2)'};flex-shrink:0}`
+            + `${ROW_SEL} [data-testid="attention-dot"],${ROW_SEL} [data-testid="attention-dot"]>span{background:${bar}!important}`;
         }
         hostRulesEl.textContent = css;
       }
     }
 
-    const flagged = actOn && Array.isArray(settings.actionNeededIds) && settings.actionNeededIds.length > 0
-      ? new Set(settings.actionNeededIds)
-      : null;
-    for (const row of document.querySelectorAll('[data-testid="conversation-row-sidebar"]')) {
-      const cid = row.getAttribute('data-cascade-id');
-      const on = Boolean(flagged && cid && flagged.has(cid));
-      if (on && row.getAttribute('data-cockpit-action') !== '1') row.setAttribute('data-cockpit-action', '1');
-      else if (!on && row.hasAttribute('data-cockpit-action')) row.removeAttribute('data-cockpit-action');
+    const flagged = actOn && settings.actionNeededIds?.length ? new Set(settings.actionNeededIds) : null;
+    for (const row of document.querySelectorAll(ROW_SEL)) {
+      const on = Boolean(flagged?.has(row.getAttribute('data-cascade-id')));
+      if (on !== (row.getAttribute('data-cockpit-action') === '1')) {
+        if (on) row.setAttribute('data-cockpit-action', '1');
+        else row.removeAttribute('data-cockpit-action');
+      }
     }
   };
 
@@ -2539,6 +2569,7 @@ export function installCockpitRuntime(
       pillHost?.remove();
       monitorNavBtn?.remove();
       toastHost?.remove();
+      window.removeEventListener('click', onCancelBtnClick, true);
       window.removeEventListener('pointerdown', onSidebarMenuTrigger, true);
       window.removeEventListener('contextmenu', onSidebarMenuTrigger, true);
       window.removeEventListener('pointerdown', onTrigDown, true);

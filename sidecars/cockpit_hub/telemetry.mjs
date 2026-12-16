@@ -724,7 +724,9 @@ export function createTelemetryEngine({
     if (idx > state.maxStepIdx) state.maxStepIdx = idx;
 
     const status = Number(s.status) || 0;
-    const isRun = status === 1 || status === 2 || status === 4;
+    // CortexStepStatus active states: 1=PENDING, 2=RUNNING, 8=GENERATING, 11=QUEUED
+    // (4=INVALID, 5=CLEARED, 6=CANCELED, 7=ERROR, 9=WAITING, 12=INTERRUPTED are non-rolling)
+    const isRun = status === 1 || status === 2 || status === 8 || status === 11;
     if (isRun) state.openStepIndices.add(idx);
     else state.openStepIndices.delete(idx);
 
@@ -907,7 +909,7 @@ export function createTelemetryEngine({
         phase = best.phase;
         activeTool = best.tool;
       }
-    } else if (state.turnStepCount === 0 && state.lastUserStepMs > 0 && Date.now() - state.lastUserStepMs < 120_000) {
+    } else if (state.turnStepCount === 0 && state.lastUserStepMs > 0 && Date.now() - state.lastUserStepMs < 25_000) {
       running = true;
       phase = 'connecting';
     }
@@ -1016,6 +1018,11 @@ export function createTelemetryEngine({
     const sig = `${st.mtimeMs}:${st.size}:${walSt?.mtimeMs || 0}:${walSt?.size || 0}`;
     const hit = dbCache.get(dbPath);
     if (hit && hit.sig === sig) {
+      // Re-evaluate time-bounded 'connecting' phase so terminated empty turns never stay cached as running
+      if (hit.snapshot?.activity?.phase === 'connecting' && Date.now() - (hit.state?.lastUserStepMs || 0) >= 25_000) {
+        const fallbackMs = Math.max(st.mtimeMs || 0, walSt?.mtimeMs || 0);
+        hit.snapshot = { ...hit.snapshot, activity: buildActivityFromState(hit.state, fallbackMs) };
+      }
       return hit.snapshot;
     }
 
@@ -1093,13 +1100,20 @@ export function createTelemetryEngine({
           }
         } catch {}
       } else {
-        const openArr = [...state.openStepIndices].slice(-8);
+        // Re-check all open steps (up to 64) so long-horizon parallel batches never orphan steps beyond 8
+        const openArr = [...state.openStepIndices].slice(-64);
         try {
           const delta = prefetchedDeltaSteps || stmts.deltaSteps.all(state.maxStepIdx);
           for (const s of delta) processStepRow(state, s, fallbackMs);
           for (let i = 0; i < openArr.length; i++) {
-            const s = stmts.stepByIdx.get(openArr[i]);
-            if (s) processStepRow(state, s, fallbackMs);
+            const oi = openArr[i];
+            const s = stmts.stepByIdx.get(oi);
+            if (s) {
+              processStepRow(state, s, fallbackMs);
+            } else {
+              state.openStepIndices.delete(oi);
+              state.turnRunningByIdx.delete(oi);
+            }
           }
         } catch {}
         try {
