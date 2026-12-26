@@ -1405,7 +1405,11 @@ export function installCockpitRuntime(
   };
 
   const syncComposerPill = () => {
-    if (disposed || settings.composerPillEnabled === false) {
+    const cid = readConversationId() || live?.context?.conversationId || '';
+    const arMap = settings.autoResumeEnabled !== false ? live?.autoResume?.armed : null;
+    const arEntry = cid && arMap && arMap[cid] ? arMap[cid] : null;
+    const showCtx = settings.composerPillEnabled !== false;
+    if (disposed || (!showCtx && !arEntry)) {
       pillHost?.remove(); pillHost = null; pillRefs = null; pillThemeKey = ''; return;
     }
     const footer = findMainFooter();
@@ -1416,7 +1420,7 @@ export function installCockpitRuntime(
       pillHost?.remove();
       pillHost = document.createElement('div');
       pillHost.id = 'agy-cockpit-pill';
-      pillHost.style.cssText = 'display:inline-flex;align-items:center;margin-left:6px;';
+      pillHost.style.cssText = 'display:inline-flex;align-items:center;gap:5px;margin-left:6px;';
       pillHost.attachShadow({ mode: 'open' });
       footer.appendChild(pillHost);
       pillThemeKey = '';
@@ -1425,38 +1429,64 @@ export function installCockpitRuntime(
     if (tk !== pillThemeKey || !pillRefs) {
       pillThemeKey = tk;
       const sh = pillHost.shadowRoot;
+      const arFg = dark ? '#34d399' : '#047857';
+      const arBg = dark ? 'rgba(16,185,129,0.12)' : 'rgba(5,150,105,0.10)';
+      const arBd = dark ? 'rgba(16,185,129,0.34)' : 'rgba(5,150,105,0.30)';
+      const arBgH = dark ? 'rgba(16,185,129,0.20)' : 'rgba(5,150,105,0.16)';
       sh.innerHTML = `
         <style>
           ${nativeTokensCss(dark)}
-          .ind {
-            display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 7px; border-radius: 4px;
-            border: 1px solid var(--c-border-subtle); background: var(--c-well); color: var(--c-fg-sec);
-            font-family: var(--c-font); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums;
-            cursor: pointer; transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 90ms var(--c-ease);
-          }
-          .ind:hover { background: var(--c-hover); border-color: var(--c-border); color: var(--c-fg); }
-          .ind:active { transform: scale(0.97); }
-          .sep { opacity: 0.35; }
+          .wrap{display:inline-flex;align-items:center;gap:5px}
+          .ind,.ar{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 7px;border-radius:4px;font-family:var(--c-font);font-size:11px;font-weight:500;font-variant-numeric:tabular-nums;cursor:pointer;transition:background 120ms ease,border-color 120ms ease,color 120ms ease,transform 90ms var(--c-ease)}
+          .ind{border:1px solid var(--c-border-subtle);background:var(--c-well);color:var(--c-fg-sec)}
+          .ind:hover{background:var(--c-hover);border-color:var(--c-border);color:var(--c-fg)}
+          .ar{border:1px solid ${arBd};background:${arBg};color:${arFg}}
+          .ar:hover{background:${arBgH};border-color:${arFg}}
+          .ind:active,.ar:active{transform:scale(0.97)}
+          .ardot{width:6px;height:6px;border-radius:50%;background:${arFg};flex-shrink:0}
+          .sep{opacity:.35}
+          .hide{display:none!important}
         </style>
-        <button type="button" class="ind" id="btn" title="Open Monitor (Alt+click to compact)"><span id="pct">0%</span><span class="sep">/</span><span id="spd">—</span></button>
+        <div class="wrap">
+          <button type="button" class="ind" id="btn" title="Open Monitor (Alt+click to compact)"><span id="pct">0%</span><span class="sep">/</span><span id="spd">—</span></button>
+          <button type="button" class="ar hide" id="ar"><span class="ardot"></span><span id="art">Auto-Resume</span></button>
+        </div>
       `;
       pillRefs = {
         btn: sh.getElementById('btn'),
         pct: sh.getElementById('pct'),
         spd: sh.getElementById('spd'),
+        ar: sh.getElementById('ar'),
+        art: sh.getElementById('art'),
       };
       pillRefs.btn.onclick = ev => {
         ev.preventDefault(); ev.stopPropagation();
         if (ev.altKey) void triggerCompact({ auto: false });
         else toggleMonitor();
       };
+      pillRefs.ar.onclick = ev => {
+        ev.preventDefault(); ev.stopPropagation();
+        const curCid = readConversationId();
+        if (curCid) toggleAutoResumeId(curCid, false);
+      };
     }
-    const ctx = live?.context || {};
-    const pct = Math.min(100, Math.round(ctx.contextPct || 0));
-    const thresh = Math.round(Number(settings.autoCompactThreshold ?? 80));
-    pillRefs.pct.textContent = `${pct}%`;
-    pillRefs.pct.style.color = pct > thresh ? 'var(--c-warn)' : 'var(--c-fg)';
-    pillRefs.spd.textContent = typeof ctx.speedTokPerSec === 'number' && ctx.speedTokPerSec > 0 ? `${ctx.speedTokPerSec} t/s` : '—';
+    pillRefs.btn.classList.toggle('hide', !showCtx);
+    if (showCtx) {
+      const ctx = live?.context || {};
+      const pct = Math.min(100, Math.round(ctx.contextPct || 0));
+      const thresh = Math.round(Number(settings.autoCompactThreshold ?? 80));
+      pillRefs.pct.textContent = `${pct}%`;
+      pillRefs.pct.style.color = pct > thresh ? 'var(--c-warn)' : 'var(--c-fg)';
+      pillRefs.spd.textContent = typeof ctx.speedTokPerSec === 'number' && ctx.speedTokPerSec > 0 ? `${ctx.speedTokPerSec} t/s` : '—';
+    }
+    pillRefs.ar.classList.toggle('hide', !arEntry);
+    if (arEntry) {
+      const waiting = arEntry.state === 'waiting_reset';
+      pillRefs.art.textContent = waiting && arEntry.resetInHuman ? `Resume ${arEntry.resetInHuman}` : (waiting ? 'Waiting reset' : 'Auto-Resume');
+      pillRefs.ar.title = waiting
+        ? `Auto-Resume waiting for ${arEntry.pool || 'quota'} ${arEntry.window || '5h'} reset — click to turn off`
+        : `Auto-Resume armed (${arEntry.pool || 'quota'} ${arEntry.window || '5h'}) — click to turn off`;
+    }
   };
 
   // =========================================================================
@@ -2387,33 +2417,60 @@ export function installCockpitRuntime(
     showToast(has ? 'Cleared Action Needed' : 'Marked as Action Needed');
   };
 
+  const toggleAutoResumeId = (cid, explicitEnabled) => {
+    if (!cid) return;
+    const armed = { ...(live?.autoResume?.armed || {}) };
+    const wasOn = Boolean(armed[cid]);
+    const nextOn = typeof explicitEnabled === 'boolean' ? explicitEnabled : !wasOn;
+    if (nextOn) armed[cid] = armed[cid] || { state: 'armed', pool: 'auto', window: '5h', resetInHuman: '' };
+    else delete armed[cid];
+    live = { ...live, autoResume: { ...(live?.autoResume || {}), armed } };
+    syncSidebarRules();
+    syncComposerPill();
+    showToast(nextOn ? 'Auto-Resume enabled for this chat' : 'Auto-Resume turned off');
+    invokeSidecar({ action: 'toggleAutoResume', conversationId: cid, enabled: nextOn });
+  };
+
   const injectActionMenuItem = cid => {
-    if (disposed || settings.actionNeededEnabled === false || !cid) return false;
+    const actOn = settings.actionNeededEnabled !== false;
+    const arOn = settings.autoResumeEnabled !== false;
+    if (disposed || (!actOn && !arOn) || !cid) return false;
     const anchor = document.querySelector('[data-testid="conversation-mark-read-menu-item"]');
     const parent = anchor?.parentElement;
     if (!anchor || !parent) return false;
-    const existing = parent.querySelector('#agy-cockpit-action-item');
-    if (existing) existing.remove();
-    const isFlagged = Array.isArray(settings.actionNeededIds) && settings.actionNeededIds.includes(cid);
-    const col = isDarkTheme() ? '#f87171' : '#dc2626';
-    const item = document.createElement('div');
-    item.id = 'agy-cockpit-action-item';
-    item.setAttribute('role', 'menuitem');
-    item.setAttribute('tabindex', '-1');
-    item.className = anchor.className || '';
-    item.style.cssText = 'cursor:pointer;display:flex;align-items:center;gap:8px;';
-    item.innerHTML = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="${col}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M3.5 14V2.5M3.5 3h8l-1.6 2.75L11.5 8.5h-8"/></svg><span style="color:${col};font-weight:500">${isFlagged ? 'Clear Action Needed' : 'Action Needed'}</span>`;
-    item.onpointerenter = () => item.setAttribute('data-highlighted', '');
-    item.onpointerleave = () => item.removeAttribute('data-highlighted');
-    const onSelect = ev => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      toggleActionNeededId(cid);
-      item.remove();
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    parent.querySelector('#agy-cockpit-action-item')?.remove();
+    parent.querySelector('#agy-cockpit-resume-item')?.remove();
+    const dark = isDarkTheme();
+    const mkItem = (id, col, svg, label, fn) => {
+      const it = document.createElement('div');
+      it.id = id;
+      it.setAttribute('role', 'menuitem');
+      it.setAttribute('tabindex', '-1');
+      it.className = anchor.className || '';
+      it.style.cssText = 'cursor:pointer;display:flex;align-items:center;gap:8px;';
+      it.innerHTML = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="${col}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0">${svg}</svg><span style="color:${col};font-weight:500">${label}</span>`;
+      it.onpointerenter = () => it.setAttribute('data-highlighted', '');
+      it.onpointerleave = () => it.removeAttribute('data-highlighted');
+      it.addEventListener('click', ev => {
+        ev.preventDefault(); ev.stopPropagation();
+        fn();
+        it.remove();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      }, true);
+      return it;
     };
-    item.addEventListener('click', onSelect, true);
-    anchor.insertAdjacentElement('afterend', item);
+    let tail = anchor;
+    if (actOn) {
+      const flagged = Array.isArray(settings.actionNeededIds) && settings.actionNeededIds.includes(cid);
+      const it = mkItem('agy-cockpit-action-item', dark ? '#f87171' : '#dc2626', '<path d="M3.5 14V2.5M3.5 3h8l-1.6 2.75L11.5 8.5h-8"/>', flagged ? 'Clear Action Needed' : 'Action Needed', () => toggleActionNeededId(cid));
+      tail.insertAdjacentElement('afterend', it);
+      tail = it;
+    }
+    if (arOn) {
+      const armed = Boolean(live?.autoResume?.armed?.[cid]);
+      const it = mkItem('agy-cockpit-resume-item', dark ? '#34d399' : '#059669', '<path d="M13 8a5 5 0 1 1-1.46-3.54"/><path d="M13 3v2.5h-2.5"/>', armed ? 'Turn off Auto-Resume' : 'Auto-Resume on Reset', () => toggleAutoResumeId(cid));
+      tail.insertAdjacentElement('afterend', it);
+    }
     return true;
   };
 
@@ -2428,7 +2485,7 @@ export function installCockpitRuntime(
 
   const ROW_SEL = '[data-testid="conversation-row-sidebar"]';
   const onSidebarMenuTrigger = ev => {
-    if (disposed || settings.actionNeededEnabled === false) return;
+    if (disposed || (settings.actionNeededEnabled === false && settings.autoResumeEnabled === false)) return;
     const t = ev.target;
     const row = t?.closest?.(ROW_SEL);
     if (!row || (ev.type === 'pointerdown' && !t.closest('[data-testid="conversation-kebab"]'))) return;
@@ -2443,11 +2500,12 @@ export function installCockpitRuntime(
     const dark = isDarkTheme();
     const hideArch = Boolean(settings.hideArchiveButton);
     const actOn = settings.actionNeededEnabled !== false;
-    const key = `${dark ? 'd' : 'l'}|${hideArch ? 1 : 0}|${actOn ? 1 : 0}`;
+    const arOn = settings.autoResumeEnabled !== false;
+    const key = `${dark ? 'd' : 'l'}|${hideArch ? 1 : 0}|${actOn ? 1 : 0}|${arOn ? 1 : 0}`;
 
     if (key !== lastHostRulesKey || (hostRulesEl && !hostRulesEl.isConnected)) {
       lastHostRulesKey = key;
-      if (!hideArch && !actOn) {
+      if (!hideArch && !actOn && !arOn) {
         hostRulesEl?.remove();
         hostRulesEl = null;
       } else {
@@ -2473,18 +2531,56 @@ export function installCockpitRuntime(
             + `${ROW_SEL}[data-cockpit-action="1"]>div:first-of-type::before{content:"";width:6px;height:6px;border-radius:50%;background:${bar};box-shadow:0 0 0 2px ${dark ? 'rgba(239,68,68,.24)' : 'rgba(220,38,38,.2)'};flex-shrink:0}`
             + `${ROW_SEL} [data-testid="attention-dot"],${ROW_SEL} [data-testid="attention-dot"]>span{background:${bar}!important}`;
         }
+        if (arOn) {
+          const ar = `${ROW_SEL}[data-cockpit-resume]`;
+          const g1 = dark ? 'rgba(16,185,129,.24)' : 'rgba(5,150,105,.18)';
+          const g2 = dark ? 'rgba(16,185,129,.09)' : 'rgba(5,150,105,.07)';
+          const g1h = dark ? 'rgba(16,185,129,.32)' : 'rgba(5,150,105,.25)';
+          const g2h = dark ? 'rgba(16,185,129,.12)' : 'rgba(5,150,105,.10)';
+          const gEdge = dark ? '#10b981' : '#059669';
+          const gWait = dark ? '#34d399' : '#059669';
+          css += `${ar}{position:relative!important}`
+            + `${ar}::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;z-index:2;background:linear-gradient(270deg,${g1} 0%,${g2} 36%,transparent 76%);box-shadow:inset -2px 0 0 ${gEdge}}`
+            + `${ar}:is(:hover,[data-selected="true"])::after{background:linear-gradient(270deg,${g1h} 0%,${g2h} 40%,transparent 80%)}`
+            + `${ROW_SEL}[data-cockpit-resume="wait"]::after{background:linear-gradient(270deg,${g1h} 0%,${g2h} 42%,transparent 82%);box-shadow:inset -2.5px 0 0 ${gWait}}`;
+        }
         hostRulesEl.textContent = css;
       }
     }
 
     const flagged = actOn && settings.actionNeededIds?.length ? new Set(settings.actionNeededIds) : null;
+    const armedMap = arOn && live?.autoResume?.armed ? live.autoResume.armed : null;
     for (const row of document.querySelectorAll(ROW_SEL)) {
-      const on = Boolean(flagged?.has(row.getAttribute('data-cascade-id')));
+      const cid = row.getAttribute('data-cascade-id');
+      const on = Boolean(flagged?.has(cid));
       if (on !== (row.getAttribute('data-cockpit-action') === '1')) {
         if (on) row.setAttribute('data-cockpit-action', '1');
         else row.removeAttribute('data-cockpit-action');
       }
+      const arInfo = cid && armedMap ? armedMap[cid] : null;
+      const arVal = arInfo ? (arInfo.state === 'waiting_reset' ? 'wait' : '1') : '';
+      if ((row.getAttribute('data-cockpit-resume') || '') !== arVal) {
+        if (arVal) row.setAttribute('data-cockpit-resume', arVal);
+        else row.removeAttribute('data-cockpit-resume');
+      }
     }
+  };
+
+  const submitPrompt = async (targetCid, text) => {
+    if (disposed || !targetCid || !text || readConversationId() !== targetCid) return false;
+    const ctrl = readComposerControl();
+    if (!ctrl || isBusy(ctrl)) return false;
+    const editor = ctrl.ib.querySelector('[contenteditable="true"]');
+    if (!editor || (editor.textContent || '').trim()) return false;
+    try {
+      editor.focus();
+      document.execCommand('insertText', false, String(text));
+      await new Promise(r => setTimeout(r, 120));
+      const sendBtn = ctrl.ib.querySelector('button[data-testid="send-button"]');
+      if (sendBtn && !sendBtn.disabled) sendBtn.click();
+      else editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+      return true;
+    } catch { return false; }
   };
 
   // ---------------- Lightweight Periodic Sync (Zero Global DOM Observer) ----------------
@@ -2510,6 +2606,7 @@ export function installCockpitRuntime(
     readConversationId,
     openMonitor() { void openMonitor(); return true; },
     triggerCompact: opts => triggerCompact(opts),
+    submitPrompt: (cid, text) => submitPrompt(cid, text),
     updateSettings(next, meta) {
       if (!next || typeof next !== 'object') return false;
       const fromSidecar = meta && typeof meta.sidecarRev === 'number' && meta.sidecarRev > lastSidecarRev;
@@ -2540,6 +2637,7 @@ export function installCockpitRuntime(
       safe(syncThoughtCard);
       safe(syncNoTunAlert);
       safe(syncNoTunFooterChip);
+      safe(syncSidebarRules);
       return true;
     },
     resolveInvoke(replyId, data) {
@@ -2566,7 +2664,9 @@ export function installCockpitRuntime(
       hostRulesEl?.remove();
       hostRulesEl = null;
       for (const r of document.querySelectorAll('[data-cockpit-action]')) r.removeAttribute('data-cockpit-action');
+      for (const r of document.querySelectorAll('[data-cockpit-resume]')) r.removeAttribute('data-cockpit-resume');
       document.getElementById('agy-cockpit-action-item')?.remove();
+      document.getElementById('agy-cockpit-resume-item')?.remove();
       dockHost?.remove();
       pillHost?.remove();
       monitorNavBtn?.remove();

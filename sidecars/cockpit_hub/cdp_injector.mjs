@@ -270,18 +270,111 @@ const minifyCssLiteral = css => css
   .join('')
   .trim();
 
-const compactRuntimeSource = src => src
-  .replace(/^\s*export\s+function\s+installCockpitRuntime/m, 'function installCockpitRuntime')
-  .replace(/const nativeTokensCss = dark => `([\s\S]*?)`;/, (_, css) => `const nativeTokensCss=dark=>\`${minifyCssLiteral(css)}\`;`)
-  .replace(/style\.textContent = `([\s\S]*?)`;/g, (_, css) => `style.textContent=\`${minifyCssLiteral(css)}\`;`)
-  .replace(/<style>([\s\S]*?)<\/style>/g, (_, css) => `<style>${minifyCssLiteral(css)}</style>`)
-  .replace(/^\s*\/\*[\s\S]*?\*\/\s*$/gm, '')
-  .split('\n')
-  .map(l => l.trim())
-  .filter(l => l && !l.startsWith('//') && !/^\/\*.*\*\/$/.test(l))
-  .join('\n')
-  .replace(/>\n</g, '><')
-  .replace(/;\n(const|let|if|return|for)\b/g, ';$1');
+const isJsWordChar = c => Boolean(c && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_' || c === '$'));
+
+const stripJsNonStringWhitespace = code => {
+  const parts = [];
+  let lastCh = '';
+  let lastTail = '';
+  const push = s => {
+    if (!s) return;
+    parts.push(s);
+    lastCh = s[s.length - 1];
+    lastTail = (lastTail + s).slice(-14);
+  };
+  let i = 0;
+  const n = code.length;
+  const tplStack = [];
+  const canStartRegex = () => {
+    const trimmed = lastTail.trimEnd();
+    if (!trimmed) return true;
+    const ch = trimmed[trimmed.length - 1];
+    if ('([{,;:?=!&|^~+-*%<>'.includes(ch)) return true;
+    return /(?:^|[^a-zA-Z0-9_$])(return|case|throw|in|of|typeof|void|delete|new|else)$/.test(trimmed);
+  };
+  const scanTpl = () => {
+    const start = i;
+    while (i < n) {
+      const c = code[i];
+      if (c === '\\') { i += 2; continue; }
+      if (c === '`') {
+        i++;
+        push(code.slice(start, i).replace(/>\s*\n\s*</g, '><').replace(/\n[ \t]+/g, '\n'));
+        return;
+      }
+      if (c === '$' && code[i + 1] === '{') {
+        i += 2;
+        push(code.slice(start, i).replace(/>\s*\n\s*</g, '><').replace(/\n[ \t]+/g, '\n'));
+        tplStack.push(0);
+        return;
+      }
+      i++;
+    }
+    push(code.slice(start, i));
+  };
+  while (i < n) {
+    const ch = code[i];
+    const nx = code[i + 1];
+    if (ch === '}' && tplStack.length && tplStack[tplStack.length - 1] === 0) {
+      tplStack.pop(); push('}'); i++; scanTpl(); continue;
+    }
+    if (ch === '{') { if (tplStack.length) tplStack[tplStack.length - 1]++; push('{'); i++; continue; }
+    if (ch === '}') { if (tplStack.length) tplStack[tplStack.length - 1]--; push('}'); i++; continue; }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      const s = i++;
+      while (i < n) {
+        if (code[i] === '\\') { i += 2; continue; }
+        if (code[i++] === q) break;
+      }
+      push(code.slice(s, i));
+      continue;
+    }
+    if (ch === '`') { push('`'); i++; scanTpl(); continue; }
+    if (ch === '/' && nx === '/') { while (i < n && code[i] !== '\n') i++; continue; }
+    if (ch === '/' && nx === '*') { i += 2; while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++; i += 2; continue; }
+    if (ch === '/' && canStartRegex()) {
+      const s = i++;
+      let inCls = false;
+      while (i < n) {
+        if (code[i] === '\\') { i += 2; continue; }
+        if (code[i] === '[') inCls = true;
+        else if (code[i] === ']') inCls = false;
+        if (!inCls && code[i++] === '/') break;
+        if (inCls) i++;
+      }
+      push(code.slice(s, i));
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      while (i < n && (code[i] === ' ' || code[i] === '\t')) i++;
+      const next = code[i] || '';
+      if ((isJsWordChar(lastCh) && isJsWordChar(next))
+        || (lastCh === '+' && next === '+') || (lastCh === '-' && next === '-')
+        || (lastCh === '/' && next === '/') || (lastCh === '>' && next === '>')
+        || (lastCh === '<' && next === '!')) push(' ');
+      continue;
+    }
+    if (ch === '\n') {
+      while (i < n && (code[i] === '\n' || code[i] === ' ' || code[i] === '\t')) i++;
+      if (lastCh && lastCh !== '\n' && lastCh !== ';' && lastCh !== '{' && lastCh !== ',') push('\n');
+      continue;
+    }
+    const s = i++;
+    while (i < n && isJsWordChar(code[i])) i++;
+    push(code.slice(s, i));
+  }
+  return parts.join('');
+};
+
+const compactRuntimeSource = src => stripJsNonStringWhitespace(
+  src
+    .replace(/^\s*export\s+function\s+installCockpitRuntime/m, 'function installCockpitRuntime')
+    .replace(/const nativeTokensCss = dark => `([\s\S]*?)`;/, (_, css) => `const nativeTokensCss=dark=>\`${minifyCssLiteral(css)}\`;`)
+    .replace(/style\.textContent = `([\s\S]*?)`;/g, (_, css) => `style.textContent=\`${minifyCssLiteral(css)}\`;`)
+    .replace(/<style>([\s\S]*?)<\/style>/g, (_, css) => `<style>${minifyCssLiteral(css)}</style>`)
+    .replace(/style="([^"]*)"/g, (_, css) => `style="${minifyCssLiteral(css)}"`),
+);
 
 export function getCompiledRuntimeBundle(owner = INSTANCE_TS) {
   const now = Date.now();
@@ -674,6 +767,23 @@ export function startCockpitInjector({
     return false;
   };
 
+  const submitPrompt = async (convId, text) => {
+    const cid = String(convId || '').trim();
+    if (!cid || !text) return false;
+    for (const entry of sockets.values()) {
+      if (!entry.context || entry.closed) continue;
+      const ok = await evaluate(
+        entry,
+        entry.context,
+        `globalThis.__agyCockpitRuntime?.submitPrompt?.(${JSON.stringify(cid)},${JSON.stringify(String(text))})`,
+        10000,
+        { awaitPromise: true },
+      );
+      if (ok) return true;
+    }
+    return false;
+  };
+
   const getActiveConvId = () => {
     const active = [...sockets.values()].filter(e => e.context && !e.closed);
     if (!active.length) return '';
@@ -690,6 +800,7 @@ export function startCockpitInjector({
     stop,
     triggerCompact,
     openMonitor,
+    submitPrompt,
     getActiveConvId,
     status: () => cdpState,
     lastError: () => lastErr,

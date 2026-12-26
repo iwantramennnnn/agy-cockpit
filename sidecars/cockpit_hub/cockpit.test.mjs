@@ -40,6 +40,12 @@ import {
 } from './telemetry.mjs';
 
 import {
+  createAutoResumeEngine,
+  createAutoResumeStore,
+  dispatchResumeMessage,
+  evaluateAutoResumeEntry,
+} from './auto_resume.mjs';
+import {
   evaluateUsageBudget,
   normalizeUsageLimits,
 } from './usage_limits.mjs';
@@ -118,6 +124,7 @@ test('Zero CJK characters and zero AI emojis anywhere in AGY Cockpit source or m
     join(PLUGIN_ROOT, 'mcp_config.json'),
     join(PLUGIN_ROOT, 'mcp', 'usage_limits_mcp.mjs'),
     join(PLUGIN_ROOT, 'skills', 'usage-limits', 'SKILL.md'),
+    join(PLUGIN_ROOT, 'skills', 'auto-resume', 'SKILL.md'),
     join(HERE, 'sidecar.json'),
     ...readdirSync(HERE).filter(f => f.endsWith('.mjs') && f !== 'cockpit.test.mjs').map(f => join(HERE, f)),
   ];
@@ -149,6 +156,7 @@ test('Sidecar HTML & JS script compile cleanly, load preload.js, and authenticat
   // Guardrail: never define bare shadcn token names (--muted, --card, --border) that preload.js overwrites!
   assert.doesNotMatch(html.replace(/\/\*[\s\S]*?\*\//g, ''), /(?:^|[\s{;])--(?:muted|card|border|background|foreground)\s*:/m);
   assert.match(html, /data-key="actionNeededEnabled"/);
+  assert.match(html, /data-key="autoResumeEnabled"/);
   assert.match(html, /data-key="hideArchiveButton"/);
   assert.match(js, /window\.sidecar\.fetch/);
   assert.match(js, /x-sidecar-token/);
@@ -637,7 +645,12 @@ test('Usage limits normalizer, budget evaluator, and MCP JSON-RPC server work en
 
   const listRes = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   assert.equal(listRes.result.tools.length, USAGE_LIMITS_TOOLS.length);
-  assert.deepEqual(listRes.result.tools.map(t => t.name), ['get_usage_limits', 'check_usage_budget']);
+  assert.deepEqual(listRes.result.tools.map(t => t.name), [
+    'get_usage_limits',
+    'check_usage_budget',
+    'set_auto_resume',
+    'get_auto_resume_status',
+  ]);
 
   const callGet = await handleMcpJsonRpc(
     { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_usage_limits', arguments: {} } },
@@ -656,4 +669,148 @@ test('Usage limits normalizer, budget evaluator, and MCP JSON-RPC server work en
 
   // Notification returns null
   assert.equal(await handleMcpJsonRpc({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
+});
+
+// ---------------- 9. Auto-Resume Store, State Machine, Dispatcher & MCP ----------------
+test('Auto-Resume store reloads cross-process edits, evaluates resets safely, dispatches 3-tier fallbacks, and wires MCP tools', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cockpit-autoresume-'));
+  try {
+    const fp = join(dir, 'auto_resume.json');
+    const storeA = createAutoResumeStore(fp);
+    const storeB = createAutoResumeStore(fp);
+
+    const t0 = Date.parse('2026-12-26T12:00:00Z');
+    const snapAt = (rem5h, remWeekly, reset5h = '2026-12-26T15:00:00Z', nowMs = t0) => normalizeUsageLimits({
+      nowMs,
+      quotas: [{
+        name: 'Gemini Models',
+        windows: [
+          { id: 'gemini-5h', window: '5h', label: '5-Hour', remainingFraction: rem5h / 100, resetTime: reset5h },
+          { id: 'gemini-weekly', window: 'weekly', label: 'Weekly', remainingFraction: remWeekly / 100, resetTime: '2026-12-30T00:00:00Z' },
+        ],
+      }],
+      conversation: { conversationId: 'conv-auto-1', modelName: 'Gemini 4 Neon (XHigh)', contextPct: 40 },
+    });
+
+    // 1. MCP set_auto_resume requires valid conversation_id
+    const badMcp = await handleMcpJsonRpc(
+      { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'set_auto_resume', arguments: { conversation_id: '', enabled: true } } },
+      { readLimitsImpl: async () => snapAt(65, 80), autoResumeStore: storeA },
+    );
+    assert.equal(badMcp.result.isError, true);
+
+    // 2. Arm via MCP (storeA) while healthy (65% left); storeB sees it automatically on disk reload
+    const armMcp = await handleMcpJsonRpc(
+      { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'set_auto_resume', arguments: { conversation_id: 'conv-auto-1', enabled: true, resume_prompt: 'Continue refactor step 4.' } } },
+      { readLimitsImpl: async () => snapAt(65, 80), autoResumeStore: storeA },
+    );
+    assert.equal(armMcp.result.isError, false);
+    const entry0 = storeB.getEntry('conv-auto-1');
+    assert.equal(entry0.pool, 'gemini');
+    assert.equal(entry0.armedState, 'armed');
+    assert.equal(entry0.resumePrompt, 'Continue refactor step 4.');
+
+    // 3. No false resume when healthy quota naturally rolls from 65% -> 100% (chat never hit exhaustion!)
+    const noFalse = evaluateAutoResumeEntry(entry0, snapAt(100, 80, '2026-12-26T20:00:00Z', t0 + 4 * 3600_000), t0 + 4 * 3600_000);
+    assert.equal(noFalse.action, 'none');
+
+    // 4. Hit 0% remaining -> transitions cleanly to waiting_reset
+    const hitZero = evaluateAutoResumeEntry(entry0, snapAt(0, 80, '2026-12-26T15:00:00Z', t0 + 1800_000), t0 + 1800_000);
+    assert.equal(hitZero.action, 'update');
+    assert.equal(hitZero.patch.armedState, 'waiting_reset');
+    const waitingEntry = { ...entry0, ...hitZero.patch };
+
+    // 5. While weekly is 0%, 5h refill does NOT fire prematurely
+    const weeklyBlocked = evaluateAutoResumeEntry(waitingEntry, snapAt(100, 0, '2026-12-26T20:00:00Z', t0 + 3 * 3600_000), t0 + 3 * 3600_000);
+    assert.equal(weeklyBlocked.action, 'none');
+    assert.equal(weeklyBlocked.reason, 'weekly-still-exhausted');
+
+    // 6. Once 5h resets to 100% and weekly > 0 -> triggers resume!
+    const readyResume = evaluateAutoResumeEntry(waitingEntry, snapAt(100, 80, '2026-12-26T20:00:00Z', t0 + 3 * 3600_000), t0 + 3 * 3600_000);
+    assert.equal(readyResume.action, 'resume');
+    assert.equal(readyResume.reason, 'quota-refilled');
+
+    // 7. Explicit await_reset pause at 50% waits until reset window actually rolls over
+    const pauseAt50 = storeA.setArmed('conv-auto-2', {
+      enabled: true,
+      pool: 'gemini',
+      window: '5h',
+      awaitReset: true,
+      currentRemainingPct: 50,
+      currentResetTime: '2026-12-26T15:00:00Z',
+      nowMs: t0,
+    }).entry;
+    assert.equal(pauseAt50.armedState, 'waiting_reset');
+    assert.equal(evaluateAutoResumeEntry(pauseAt50, snapAt(50, 80, '2026-12-26T15:00:00Z', t0 + 60_000), t0 + 60_000).action, 'none');
+    assert.equal(evaluateAutoResumeEntry(pauseAt50, snapAt(100, 80, '2026-12-26T20:00:00Z', t0 + 3 * 3600_000 + 20_000), t0 + 3 * 3600_000 + 20_000).action, 'resume');
+
+    // 8. 3-tier dispatcher falls back cleanly: --as-user -> agentapi message -> CDP composer
+    const calls = [];
+    const r1 = await dispatchResumeMessage('conv-auto-1', 'Go', {
+      agentApiBin: '/bin/agentapi',
+      execFileImpl: async (_bin, args) => { calls.push(args); return { stdout: '', stderr: '' }; },
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.method, 'agentapi-as-user');
+    assert.equal(calls[0][1], '--as-user');
+
+    let cdpCalled = false;
+    const r3 = await dispatchResumeMessage('conv-auto-1', 'Go', {
+      agentApiBin: '/bin/agentapi',
+      execFileImpl: async () => { throw new Error('denied'); },
+      cdpSubmitImpl: async (cid, txt) => { cdpCalled = cid === 'conv-auto-1' && txt === 'Go'; return true; },
+    });
+    assert.equal(r3.ok, true);
+    assert.equal(r3.method, 'cdp-composer');
+    assert.equal(cdpCalled, true);
+
+    // 9. Engine skips running conversations and dispatches once idle, keeping continuous chat armed
+    let runState = 'RUN_STATE_RUNNING';
+    let quotaRem = 0;
+    const dispatched = [];
+    const engine = createAutoResumeEngine({
+      store: storeB,
+      fetchQuotas: async () => [{
+        name: 'Gemini Models',
+        windows: [
+          { id: 'gemini-5h', window: '5h', label: '5-Hour', remainingFraction: quotaRem / 100, resetTime: '2026-12-26T15:00:00Z' },
+          { id: 'gemini-weekly', window: 'weekly', label: 'Weekly', remainingFraction: 0.8, resetTime: '2026-12-30T00:00:00Z' },
+        ],
+      }],
+      queryConversationImpl: async () => ({ ok: true, runState, archived: false, notFound: false, title: 'Refactor' }),
+      dispatchImpl: async (cid, txt) => { dispatched.push([cid, txt]); return { ok: true, method: 'agentapi-as-user' }; },
+    });
+    storeB.removeEntry('conv-auto-2');
+    // Observe 0% exhaustion
+    await engine.tick({ forceQuota: true });
+    assert.equal(storeB.getEntry('conv-auto-1').armedState, 'waiting_reset');
+    // Backdate sawExhaustedAt past 15s wait and refill quota to 100% while still RUNNING
+    storeB.updateEntry('conv-auto-1', { sawExhaustedAt: Date.now() - 60_000 });
+    quotaRem = 100;
+    await engine.tick({ forceQuota: true });
+    assert.equal(dispatched.length, 0, 'Must never interrupt a RUNNING conversation');
+    // Now idle -> resumes!
+    runState = 'RUN_STATE_IDLE';
+    await engine.tick({ forceQuota: true });
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0][0], 'conv-auto-1');
+    assert.equal(storeB.getEntry('conv-auto-1').resumeCount, 1);
+    assert.equal(storeB.getEntry('conv-auto-1').armedState, 'armed');
+
+    // 10. MCP status + disarm
+    const statusRes = await handleMcpJsonRpc(
+      { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'get_auto_resume_status', arguments: { conversation_id: 'conv-auto-1' } } },
+      { readLimitsImpl: async () => snapAt(100, 80), autoResumeStore: storeA },
+    );
+    assert.equal(JSON.parse(statusRes.result.content[0].text).isArmed, true);
+
+    const disarmRes = await handleMcpJsonRpc(
+      { jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'set_auto_resume', arguments: { conversation_id: 'conv-auto-1', enabled: false } } },
+      { readLimitsImpl: async () => snapAt(100, 80), autoResumeStore: storeA },
+    );
+    assert.equal(JSON.parse(disarmRes.result.content[0].text).enabled, false);
+    assert.equal(storeB.getEntry('conv-auto-1'), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

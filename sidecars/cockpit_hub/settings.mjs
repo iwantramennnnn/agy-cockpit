@@ -14,6 +14,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   composerPillEnabled: true,
   actionNeededEnabled: true,
   actionNeededIds: [],
+  autoResumeEnabled: true,
   hideArchiveButton: false,
   noTunEnabled: false,
   noTunSource: 'auto',
@@ -50,6 +51,7 @@ export function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
     actionNeededIds: Array.isArray(src.actionNeededIds)
       ? [...new Set(src.actionNeededIds.filter(id => typeof id === 'string' && /^[a-zA-Z0-9_-]{4,80}$/.test(id)))].slice(0, 200)
       : [...(Array.isArray(base.actionNeededIds) ? base.actionNeededIds : [])],
+    autoResumeEnabled: bool('autoResumeEnabled', base.autoResumeEnabled),
     hideArchiveButton: bool('hideArchiveButton', base.hideArchiveButton),
     noTunEnabled: bool('noTunEnabled', base.noTunEnabled),
     noTunSource: src.noTunSource === 'manual' ? 'manual' : (src.noTunSource === 'auto' ? 'auto' : base.noTunSource),

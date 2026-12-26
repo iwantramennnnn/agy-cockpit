@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { createAutoResumeEngine } from './auto_resume.mjs';
 import { startCockpitInjector } from './cdp_injector.mjs';
 import { ensureLoopbackNoProxy } from './loopback_fetch.mjs';
 import { createSettingsStore, getConfigDir } from './settings.mjs';
@@ -126,6 +127,22 @@ async function main() {
   let sidecarRev = 0;
   let lastStatus = { cdpState: 'unknown', pageCount: 0, attachedCount: 0, bundleBytes: 0 };
   let injectorRef = null;
+  let latestQuotas = [];
+
+  const fetchQuotasTracked = async (opts = { force: false }) => {
+    const q = await telemetry.fetchQuota(opts);
+    if (Array.isArray(q) && q.length) latestQuotas = q;
+    return q;
+  };
+
+  const autoResume = createAutoResumeEngine({
+    getEnabled: () => settingsStore.read().autoResumeEnabled !== false,
+    fetchQuotas: fetchQuotasTracked,
+    getConversationMetrics: cid => telemetry.getConversationMetrics(cid),
+    cdpSubmitImpl: (cid, text) => injectorRef?.submitPrompt?.(cid, text),
+    onChange: () => { void injectorRef?.tick(); },
+  });
+  autoResume.start();
 
   const handleInvoke = async (payload = {}) => {
     const action = String(payload.action || '');
@@ -137,8 +154,19 @@ async function main() {
       void injectorRef?.tick();
       return { replyId, data: { ok: true } };
     }
+    if (action === 'toggleAutoResume') {
+      const res = await autoResume.toggleConversation(payload.conversationId || '', {
+        enabled: typeof payload.enabled === 'boolean' ? payload.enabled : undefined,
+        pool: payload.pool || 'auto',
+        window: payload.window || '5h',
+        resumePrompt: typeof payload.resumePrompt === 'string' ? payload.resumePrompt : '',
+      });
+      void injectorRef?.tick();
+      return { replyId, data: res };
+    }
     if (action === 'refreshLive') {
-      await telemetry.fetchQuota({ force: true });
+      await fetchQuotasTracked({ force: true });
+      await autoResume.tick({ forceQuota: false });
       void injectorRef?.tick();
       return { replyId, data: { ok: true } };
     }
@@ -161,13 +189,14 @@ async function main() {
     productRoots,
     getSettings: () => settingsStore.read(),
     getSettingsMeta: () => ({ ackClientRev, sidecarRev }),
-    getQuotas: () => telemetry.fetchQuota({ force: false }),
+    getQuotas: () => fetchQuotasTracked({ force: false }),
     getLiveTelemetry: convId => {
       const cleanCid = String(convId || '').trim();
       return {
         context: telemetry.getConversationMetrics(cleanCid),
         today: telemetry.getTodaySummary(),
         noTun: noTun.getSafetyNetSignal(),
+        autoResume: autoResume.getClientPayload(latestQuotas),
       };
     },
     onInvoke: handleInvoke,
@@ -187,7 +216,7 @@ async function main() {
     app.api('/api/state', async () => {
       const convId = injector.getActiveConvId();
       const [quotas, noTunStatus] = await Promise.all([
-        telemetry.fetchQuota({ force: false }),
+        fetchQuotasTracked({ force: false }),
         noTun.getStatus({ force: false }),
       ]);
       return {
@@ -198,6 +227,7 @@ async function main() {
         relaunchCommand: getRelaunchCommand(),
         settings: settingsStore.read(),
         noTun: noTunStatus,
+        autoResume: autoResume.getClientPayload(quotas),
         live: {
           context: telemetry.getConversationMetrics(convId),
           quotas,
@@ -206,6 +236,17 @@ async function main() {
         },
       };
     }, 'GET');
+
+    app.api('/api/auto-resume/toggle', async data => {
+      const res = await autoResume.toggleConversation(data?.conversationId || injector.getActiveConvId(), {
+        enabled: typeof data?.enabled === 'boolean' ? data.enabled : undefined,
+        pool: data?.pool || 'auto',
+        window: data?.window || '5h',
+        resumePrompt: typeof data?.resumePrompt === 'string' ? data.resumePrompt : '',
+      });
+      void injector.tick();
+      return { ...res, autoResume: autoResume.getClientPayload(latestQuotas) };
+    }, 'POST');
 
     app.api('/api/settings', data => {
       const next = settingsStore.update(data || {});
@@ -253,6 +294,7 @@ async function main() {
     stopping = true;
     console.log('[agy-cockpit] stopping:', reason);
     try {
+      autoResume.stop();
       await injector.stop();
       telemetry.close();
     }

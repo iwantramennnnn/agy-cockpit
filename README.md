@@ -31,6 +31,13 @@ Full-screen cost, token, cache hit-rate, decode speed (`tok/s`), and Avg / P95 T
   <img src="docs/images/monitor-dashboard.png" alt="AGY Cockpit Monitor Dashboard" width="100%" />
 </p>
 
+### Auto-Resume on Quota Reset
+Say `Turn on autoresume` inside any chat (or toggle **Auto-Resume on Reset** from a chat's `...` menu) to arm automatic continuation when your 5-hour or weekly quota resets — even if a long-horizon task hits `0%` or Antigravity restarts. Armed chats show a subtle emerald gradient from the right edge of their sidebar row and an emerald `Auto-Resume` chip in the active chat composer footer.
+
+<p align="center">
+  <img src="docs/images/auto-resume.png" alt="Auto-Resume green right-edge sidebar gradient and active chat indicator" width="760" />
+</p>
+
 ### Action Needed Chat Highlight & Archive-Button Guard
 Chats waiting on your approval/input automatically turn crimson in the sidebar, and any chat can be manually flagged via right-click or the `...` menu (`Action Needed`) so it stays red across clicks and restarts until cleared. Optionally hide the hover quick-archive icon to prevent accidental archiving.
 
@@ -77,9 +84,13 @@ Route Antigravity and `language_server` through your macOS System Proxy (`scutil
    - Right-click any sidebar chat (or open its `...` menu) to toggle **Action Needed** manually — persists across clicks and restarts until you click **Clear Action Needed**.
    - Optional **Hide chat archive button** toggle removes the hover quick-archive icon on chat rows while preserving **Archive** inside the `...` menu.
 6. **Model-Readable Usage Limits & Quota Budget Guard (MCP + Skill + CLI):**
-   - Ships a zero-dependency local MCP server (`agy-cockpit`: `get_usage_limits`, `check_usage_budget`) and the `agy-cockpit-usage-limits` skill so models can read live 5-hour & weekly quota directly from Antigravity's daemon.
+   - Ships a zero-dependency local MCP server (`agy-cockpit`: `get_usage_limits`, `check_usage_budget`, `set_auto_resume`, `get_auto_resume_status`) and skills (`agy-cockpit-usage-limits`, `agy-cockpit-auto-resume`) so models can read live 5-hour & weekly quota directly from Antigravity's daemon.
    - Enables natural budget rules like *"stop using limits at 50% of 5-hour limit"* or *"pause if weekly quota drops below 20% remaining"* — works in main conversations, `/goal` runs, and subagents (with CLI fallback `usage_limits.mjs`).
-7. **Optional macOS No-TUN Proxy Launcher & Safety Net:**
+7. **Chat-Initiated Auto-Resume on Quota Reset:**
+   - Say **"Turn on autoresume"** / **"Turn off autoresume"** directly inside any chat (or toggle via right-click / `...` menu or the emerald composer chip).
+   - Armed chats display a subtle green right-edge gradient on their sidebar row (composing cleanly with red Action Needed on the left edge) plus a green `Auto-Resume` chip in the active chat window.
+   - Runs in AGY Cockpit's background Node.js sidecar (`auto_resume.mjs`, 0 tokens while waiting), persists across restarts to `auto_resume.json`, verifies live quota recovery and idle conversation state (`ConversationService/GetConversation`), and dispatches continuation via `agentapi send-message --as-user` (with automatic fallbacks).
+8. **Optional macOS No-TUN Proxy Launcher & Safety Net:**
    - Auto-detects macOS System Proxy (`scutil --proxy`) or local HTTP/Mixed/SOCKS ports with zero TUN required.
    - Builds `~/Applications/Antigravity (No-TUN).app` (plus optional Desktop copy) with a 10-resolution Retina `AppIcon.icns` while delegating execution to the untouched, Apple-signed `/Applications/Antigravity.app` binary.
    - Displays a subtle `No-TUN` / `Direct` status chip beside `Settings` and a prominent safety-net banner if opened directly while No-TUN is enabled, with 1-click **Relaunch in No-TUN** or **Keep direct**.
@@ -121,7 +132,7 @@ Then in **Google Antigravity Desktop**:
 
 ## Testing & Verification
 
-Run the zero-dependency unit test suite (13 tests covering bundle compilation, zero-CJK/zero-emoji guardrails, settings sanitization, incremental SQLite parity, terminated/long-horizon activity state, 4-layer Auto-Compact guards, CDP relaunch scripts, No-TUN icon/script validation, and Usage Limits MCP tools):
+Run the zero-dependency unit test suite (14 tests covering bundle compilation, zero-CJK/zero-emoji guardrails, settings sanitization, incremental SQLite parity, terminated/long-horizon activity state, 4-layer Auto-Compact guards, CDP relaunch scripts, No-TUN icon/script validation, Usage Limits MCP tools, and Auto-Resume state transitions/dispatch):
 
 ```bash
 node --test ~/.gemini/config/plugins/agy-cockpit/sidecars/cockpit_hub/cockpit.test.mjs

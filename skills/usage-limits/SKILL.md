@@ -37,3 +37,4 @@ Flags: `--window 5h|weekly|both`, `--pool auto|gemini|claude|gpt|3p|any`, `--max
 3. **Stop cleanly the moment `shouldStop` is `true`:**
    - Do not launch new subagents, long commands, or additional edit cycles.
    - Leave files in a clean state, summarize completed work and remaining steps clearly, and report the exact `usedPct`, `remainingPct`, and `resetInHuman` from the check result.
+   - If the user also wants the task to continue automatically after reset (Auto-Resume), call `set_auto_resume` with the current `conversation_id`, `enabled: true`, `await_reset: true`, and a concrete `resume_prompt` naming the exact next step before ending your turn.

@@ -1,5 +1,12 @@
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import {
+  createAutoResumeStore,
+  DEFAULT_RESUME_PROMPT,
+  isValidConversationId,
+  normalizePoolChoice,
+  pickPoolWindow,
+} from '../sidecars/cockpit_hub/auto_resume.mjs';
 import { ensureLoopbackNoProxy } from '../sidecars/cockpit_hub/loopback_fetch.mjs';
 import { evaluateUsageBudget, readUsageLimits } from '../sidecars/cockpit_hub/usage_limits.mjs';
 
@@ -65,9 +72,80 @@ export const USAGE_LIMITS_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'set_auto_resume',
+    description:
+      'Turn AGY Cockpit Auto-Resume on or off for a specific Antigravity conversation. When enabled, the chat row displays a green right-edge gradient in the sidebar and AGY Cockpit automatically resumes the conversation after the 5-hour or weekly quota resets (even if it hits 0% or Antigravity restarts). Always pass the exact Conversation ID from <user_information>.',
+    inputSchema: {
+      type: 'object',
+      required: ['conversation_id', 'enabled'],
+      properties: {
+        conversation_id: {
+          type: 'string',
+          description: 'Required exact Conversation ID of the chat to arm or disarm (from <user_information>).',
+        },
+        enabled: {
+          type: 'boolean',
+          description: 'true to turn on Auto-Resume for this chat; false to turn it off.',
+        },
+        pool: {
+          type: 'string',
+          enum: ['auto', 'gemini', 'claude', 'gpt', '3p'],
+          description: 'Quota pool to watch. Defaults to "auto" (inferred from this conversation model).',
+        },
+        window: {
+          type: 'string',
+          enum: ['5h', 'weekly'],
+          description: 'Quota reset window to watch: "5h" (default) or "weekly".',
+        },
+        resume_prompt: {
+          type: 'string',
+          description: 'Optional custom continuation prompt sent automatically when quota resets.',
+        },
+        continuous: {
+          type: 'boolean',
+          description: 'Stay armed across multiple reset cycles until turned off (default true). Set false for one-shot resume.',
+        },
+        pause_threshold_pct: {
+          type: 'number',
+          minimum: 0,
+          maximum: 95,
+          description: 'Remaining quota % at or below which AGY Cockpit considers the chat quota-paused and awaits reset (default 5).',
+        },
+        await_reset: {
+          type: 'boolean',
+          description: 'Set true when explicitly pausing right now to wait for the next quota reset even if remaining quota is above pause_threshold_pct.',
+        },
+        title: {
+          type: 'string',
+          description: 'Optional short chat label for the AGY Cockpit sidecar panel.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_auto_resume_status',
+    description:
+      'Inspect AGY Cockpit Auto-Resume status for the current conversation or all armed conversations, including watched pool, armed/waiting state, resume count, and live reset countdown.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_id: {
+          type: 'string',
+          description: 'Optional conversation ID to inspect specifically alongside all armed conversations.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
-export async function handleMcpJsonRpc(msg, { readLimitsImpl = readUsageLimits } = {}) {
+export async function handleMcpJsonRpc(msg, {
+  readLimitsImpl = readUsageLimits,
+  autoResumeStore = null,
+} = {}) {
+  const store = autoResumeStore || createAutoResumeStore();
   const hasId = msg && msg.id !== undefined && msg.id !== null;
   const okRes = result => (hasId ? { jsonrpc: '2.0', id: msg.id, result } : null);
   const errRes = (code, message) => (hasId ? { jsonrpc: '2.0', id: msg.id, error: { code, message } } : null);
@@ -119,6 +197,96 @@ export async function handleMcpJsonRpc(msg, { readLimitsImpl = readUsageLimits }
         });
         return okRes({
           content: [{ type: 'text', text: JSON.stringify({ ...verdict, pools: snapshot.pools, conversation: snapshot.conversation, fetchedAt: snapshot.fetchedAt }, null, 2) }],
+          isError: false,
+        });
+      }
+      if (name === 'set_auto_resume') {
+        const cid = typeof args.conversation_id === 'string' ? args.conversation_id.trim() : '';
+        if (!isValidConversationId(cid)) {
+          return okRes({
+            content: [{ type: 'text', text: 'conversation_id is required — pass the exact Conversation ID from <user_information>.' }],
+            isError: true,
+          });
+        }
+        const enabled = Boolean(args.enabled);
+        if (!enabled) {
+          const res = store.setArmed(cid, { enabled: false });
+          return okRes({
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                ok: true,
+                conversationId: cid,
+                enabled: false,
+                wasArmed: Boolean(res.existed),
+                armedCount: res.armedCount,
+                message: 'Auto-Resume turned off for this conversation.',
+              }, null, 2),
+            }],
+            isError: false,
+          });
+        }
+        const snapshot = await readLimitsImpl({ conversationId: cid, includeToday: false }).catch(() => ({ ok: false, pools: [], conversation: null }));
+        const modelName = snapshot?.conversation?.modelName || '';
+        const resolvedPool = normalizePoolChoice(args.pool || 'auto', modelName);
+        const win = args.window === 'weekly' ? 'weekly' : '5h';
+        const { target } = pickPoolWindow(snapshot, resolvedPool, win);
+        const res = store.setArmed(cid, {
+          enabled: true,
+          pool: resolvedPool,
+          modelName,
+          window: win,
+          continuous: typeof args.continuous === 'boolean' ? args.continuous : true,
+          resumePrompt: typeof args.resume_prompt === 'string' ? args.resume_prompt : '',
+          pauseThresholdPct: args.pause_threshold_pct ?? 5,
+          awaitReset: Boolean(args.await_reset),
+          currentRemainingPct: target ? target.remainingPct : null,
+          currentResetTime: target?.resetTime || '',
+          title: typeof args.title === 'string' ? args.title : '',
+        });
+        return okRes({
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              ok: res.ok,
+              conversationId: cid,
+              enabled: true,
+              entry: res.entry,
+              armedCount: res.armedCount,
+              currentQuota: target || null,
+              defaultPromptUsed: !args.resume_prompt ? DEFAULT_RESUME_PROMPT : undefined,
+              message: res.entry?.armedState === 'waiting_reset'
+                ? `Auto-Resume armed and waiting for ${resolvedPool} ${win} reset${target?.resetInHuman ? ` (${target.resetInHuman})` : ''}.`
+                : `Auto-Resume armed for ${resolvedPool} ${win} window. Sidebar green right-edge indicator is now active.`,
+            }, null, 2),
+          }],
+          isError: !res.ok,
+        });
+      }
+      if (name === 'get_auto_resume_status') {
+        const cid = typeof args.conversation_id === 'string' ? args.conversation_id.trim() : '';
+        const snapshot = await readLimitsImpl({ conversationId: cid, includeToday: false }).catch(() => ({ ok: false, pools: [], conversation: null }));
+        const entries = store.listEntries().map(e => {
+          const { target } = pickPoolWindow(snapshot, e.pool, e.window);
+          return {
+            ...e,
+            currentRemainingPct: target ? target.remainingPct : null,
+            resetInHuman: target?.resetInHuman || '',
+          };
+        });
+        const current = cid ? (entries.find(e => e.conversationId === cid) || null) : null;
+        return okRes({
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              ok: true,
+              conversationId: cid || null,
+              isArmed: Boolean(current),
+              current,
+              armedCount: entries.length,
+              armed: entries,
+            }, null, 2),
+          }],
           isError: false,
         });
       }

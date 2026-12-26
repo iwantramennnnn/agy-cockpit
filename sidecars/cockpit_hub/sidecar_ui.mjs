@@ -179,6 +179,11 @@ export function createSidecarHtml() {
   .meta-row { display: flex; justify-content: space-between; font-size: 11px; color: var(--ck-fg-muted); padding: 2px 0; font-variant-numeric: tabular-nums; }
   .msg { font-size: 11px; color: var(--ck-ok); margin-top: 6px; min-height: 0; }
   .msg:empty { display: none; }
+  .ar-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .ar-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 5px; border: 1px solid rgba(16,185,129,0.28); background: linear-gradient(270deg, rgba(16,185,129,0.14) 0%, rgba(16,185,129,0.03) 75%); min-width: 0; }
+  .ar-info { min-width: 0; flex: 1; }
+  .ar-name { font-size: 11.5px; font-weight: 550; color: var(--ck-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ar-sub { font-size: 10.5px; color: var(--ck-ok); font-variant-numeric: tabular-nums; }
   .hide { display: none !important; }
 </style>
 </head>
@@ -230,6 +235,18 @@ export function createSidecarHtml() {
       <button type="button" id="refreshBtn">Refresh</button>
     </div>
     <div class="msg" id="actMsg"></div>
+  </div>
+
+  <div class="sec" id="autoResumeCard">
+    <div class="sec-top">
+      <div class="sec-h" style="display:inline-flex;align-items:center;gap:6px;">
+        <span>Auto-Resume</span>
+        <span class="status" id="arBadge"><span class="sdot"></span><span id="arBadgeTxt">Idle</span></span>
+      </div>
+      <input type="checkbox" data-key="autoResumeEnabled" aria-label="Toggle Auto-Resume on quota reset" />
+    </div>
+    <div class="tdesc">Say <code class="inline-code">Turn on autoresume</code> in any chat (or use its <code class="inline-code">...</code> menu) to continue automatically when 5-hour or weekly quota resets.</div>
+    <div class="ar-list hide" id="arList"></div>
   </div>
 
   <div class="sec" id="noTunCard">
@@ -471,6 +488,38 @@ export function createSidecarScript() {
     const th = Number(curSettings.autoCompactThreshold ?? 80);
     qs('#threshRng').value = String(th);
     qs('#threshVal').textContent = th + '%';
+
+    const ar = st.autoResume || { enabled: true, list: [] };
+    const arList = Array.isArray(ar.list) ? ar.list : [];
+    const arBadge = qs('#arBadge');
+    const arTxt = qs('#arBadgeTxt');
+    if (curSettings.autoResumeEnabled === false) {
+      arBadge.className = 'status';
+      arTxt.textContent = 'Off';
+    } else if (arList.length) {
+      arBadge.className = 'status ok';
+      arTxt.textContent = arList.length + ' armed';
+    } else {
+      arBadge.className = 'status';
+      arTxt.textContent = 'Ready';
+    }
+    const listEl = qs('#arList');
+    listEl.classList.toggle('hide', arList.length === 0);
+    if (arList.length) {
+      listEl.innerHTML = arList.map(item => {
+        const name = item.title || item.conversationId.slice(0, 8);
+        const stTxt = item.state === 'waiting_reset'
+          ? ('Waiting for ' + item.pool + ' ' + item.window + ' reset' + (item.resetInHuman ? ' (' + item.resetInHuman + ')' : ''))
+          : ('Armed · ' + item.pool + ' ' + item.window + (item.remainingPct !== null ? ' (' + Math.round(item.remainingPct) + '% left)' : ''));
+        return '<div class="ar-item"><div class="ar-info"><div class="ar-name">' + esc(name) + '</div><div class="ar-sub">' + esc(stTxt) + '</div></div><button type="button" class="link-btn" data-ar-off="' + esc(item.conversationId) + '">Off</button></div>';
+      }).join('');
+      for (const b of qsa('[data-ar-off]')) {
+        b.onclick = async () => {
+          await api('/api/auto-resume/toggle', { conversationId: b.dataset.arOff, enabled: false });
+          await load();
+        };
+      }
+    }
   };
 
   const load = async () => {
