@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import {
   DEFAULT_NO_PROXY,
   detectActiveTunAdapter,
+  httpConnectTlsRequest,
   normalizeProxyUrl,
   readMacSystemProxy,
   scanListeningProxies,
@@ -73,16 +74,18 @@ async function main() {
 
   console.log(`\nTesting proxy         : ${proxyUrl}`);
   const conn = await testNoTunConnectivity(proxyUrl);
-  console.log(`4. Google API TLS     : ${conn.ok ? `PASS (HTTP ${conn.httpStatus}, ${conn.latencyMs}ms total / ${conn.rttMs}ms RTT)` : `FAIL (${conn.error})`}`);
+  const gapi = await httpConnectTlsRequest({ proxyUrl, targetHost: 'www.googleapis.com', path: '/', method: 'HEAD', timeoutMs: 7000 });
+  console.log(`4. CloudCode API TLS  : ${conn.ok ? `PASS (HTTP ${conn.httpStatus}, ${conn.latencyMs}ms total / ${conn.rttMs}ms RTT)` : `FAIL (${conn.error})`}`);
+  console.log(`5. Google APIs TLS    : ${gapi.ok ? `PASS (HTTP ${gapi.httpStatus}, ${gapi.rttMs}ms RTT via www.googleapis.com)` : `FAIL (${gapi.error})`}`);
   if (conn.exitIp || conn.exitLoc) {
     console.log(`   CONNECT exit       : ${conn.exitIp || '?'} (${conn.exitLoc || '?'})`);
   }
-  console.log(`5. Loopback 127.0.0.1 : ${conn.loopbackOk ? `PASS (${conn.loopbackMs}ms direct, not hijacked)` : 'FAIL'}`);
+  console.log(`6. Loopback 127.0.0.1 : ${conn.loopbackOk ? `PASS (${conn.loopbackMs}ms direct, not hijacked)` : 'FAIL'}`);
 
   const sub = await probeSubprocessWithEnv(proxyUrl);
-  console.log(`6. Child Node process : ${sub.ok ? `PASS — exits via ${sub.ip} (${sub.loc}) in ${sub.ms}ms` : `FAIL (${sub.error})`}`);
+  console.log(`7. Child Node process : ${sub.ok ? `PASS — exits via ${sub.ip} (${sub.loc}) in ${sub.ms}ms` : `FAIL (${sub.error})`}`);
 
-  const allOk = conn.ok && conn.loopbackOk && sub.ok;
+  const allOk = conn.ok && gapi.ok && conn.loopbackOk && sub.ok;
   console.log('\n' + (allOk ? 'RESULT: ALL CHECKS PASSED — Ready for No-TUN mode!' : 'RESULT: ONE OR MORE CHECKS FAILED — see details above.') + '\n');
   process.exit(allOk ? 0 : 1);
 }

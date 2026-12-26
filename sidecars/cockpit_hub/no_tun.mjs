@@ -384,13 +384,26 @@ ensure_safe_no_proxy() {
   done
   printf '%s\\n' "$np"
 }
+read_macos_socks_proxy() {
+  local out
+  out="$(/usr/sbin/scutil --proxy 2>/dev/null || true)"
+  local en host port
+  en="$(printf '%s\n' "$out" | awk '$1=="SOCKSEnable"{print $3;exit}')"
+  if [ "$en" = "1" ]; then
+    host="$(printf '%s\n' "$out" | awk '$1=="SOCKSProxy"{print $3;exit}')"
+    port="$(printf '%s\n' "$out" | awk '$1=="SOCKSPort"{print $3;exit}')"
+    [ -n "$host" ] && [ -n "$port" ] && { echo "socks5://$host:$port"; return 0; }
+  fi
+}
 resolve_live_proxy() {
   LIVE_PROXY=""
+  LIVE_ALL_PROXY=""
   FROM_SYS=0
   CFG_SRC="$(json_str source)"
   CFG_URL="$(normalize_proxy_url "$(json_str proxyUrl)")"
   CFG_NOPROXY="$(ensure_safe_no_proxy "$(json_str noProxy)")"
   SYS_P="$(read_macos_proxy)"
+  SYS_SOCKS="$(read_macos_socks_proxy)"
   if [ "$CFG_SRC" = "manual" ] && [ -n "$CFG_URL" ] && url_alive "$CFG_URL"; then
     LIVE_PROXY="$CFG_URL"
     [ -n "$SYS_P" ] && [ "$CFG_URL" = "$SYS_P" ] && FROM_SYS=1
@@ -403,6 +416,11 @@ resolve_live_proxy() {
     for p in 7897 7890 6152 10809 7891 20171 1087 10808 8080; do
       if port_alive 127.0.0.1 "$p"; then LIVE_PROXY="http://127.0.0.1:$p"; break; fi
     done
+  fi
+  if [ -n "$SYS_SOCKS" ] && url_alive "$SYS_SOCKS"; then
+    LIVE_ALL_PROXY="$SYS_SOCKS"
+  elif [ -n "$LIVE_PROXY" ]; then
+    LIVE_ALL_PROXY="$LIVE_PROXY"
   fi
 }`;
 
@@ -468,6 +486,10 @@ if [ "$FORCE_NOTUN" = "1" ] || [ "$CFG_ENABLED" = "1" ]; then
     export http_proxy="$LIVE_PROXY"
     export HTTPS_PROXY="$LIVE_PROXY"
     export https_proxy="$LIVE_PROXY"
+    if [ -n "$LIVE_ALL_PROXY" ]; then
+      export ALL_PROXY="$LIVE_ALL_PROXY"
+      export all_proxy="$LIVE_ALL_PROXY"
+    fi
     export NO_PROXY="$CFG_NOPROXY"
     export no_proxy="$CFG_NOPROXY"
     export NODE_USE_ENV_PROXY="1"
@@ -501,6 +523,7 @@ export HTTP_PROXY="$LIVE_PROXY"
 export http_proxy="$LIVE_PROXY"
 export HTTPS_PROXY="$LIVE_PROXY"
 export https_proxy="$LIVE_PROXY"
+[ -n "$LIVE_ALL_PROXY" ] && { export ALL_PROXY="$LIVE_ALL_PROXY"; export all_proxy="$LIVE_ALL_PROXY"; }
 export NO_PROXY="$CFG_NOPROXY"
 export no_proxy="$CFG_NOPROXY"
 export NODE_USE_ENV_PROXY="1"

@@ -39,6 +39,15 @@ import {
   parseQuotaGroups,
 } from './telemetry.mjs';
 
+import {
+  evaluateUsageBudget,
+  normalizeUsageLimits,
+} from './usage_limits.mjs';
+import {
+  handleMcpJsonRpc,
+  USAGE_LIMITS_TOOLS,
+} from '../../mcp/usage_limits_mcp.mjs';
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = join(HERE, '..', '..');
 
@@ -106,6 +115,9 @@ test('Zero CJK characters and zero AI emojis anywhere in AGY Cockpit source or m
   const emojiRe = /[\u{1F300}-\u{1FAFF}\u2600-\u26FF\u2700-\u27BF]/u;
   const files = [
     join(PLUGIN_ROOT, 'plugin.json'),
+    join(PLUGIN_ROOT, 'mcp_config.json'),
+    join(PLUGIN_ROOT, 'mcp', 'usage_limits_mcp.mjs'),
+    join(PLUGIN_ROOT, 'skills', 'usage-limits', 'SKILL.md'),
     join(HERE, 'sidecar.json'),
     ...readdirSync(HERE).filter(f => f.endsWith('.mjs') && f !== 'cockpit.test.mjs').map(f => join(HERE, f)),
   ];
@@ -541,4 +553,91 @@ test('No-TUN shell scripts pass bash -n, bundle generates distinct AppIcon.icns,
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------- 8. Model-Readable Usage Limits & MCP Server ----------------
+test('Usage limits normalizer, budget evaluator, and MCP JSON-RPC server work end-to-end', async () => {
+  const nowMs = Date.parse('2026-12-26T12:00:00Z');
+  const mockSnap = normalizeUsageLimits({
+    nowMs,
+    quotas: [
+      {
+        name: 'Gemini Models',
+        windows: [
+          { id: 'gemini-5h', window: '5h', label: '5-Hour', remainingFraction: 0.48, resetTime: '2026-12-26T14:30:00Z' },
+          { id: 'gemini-weekly', window: 'weekly', label: 'Weekly', remainingFraction: 0.72, resetTime: '2026-12-28T12:00:00Z' },
+        ],
+      },
+      {
+        name: 'Claude and GPT models',
+        windows: [
+          { id: '3p-5h', window: '5h', label: '5-Hour', remainingFraction: 0.90, resetTime: '' },
+          { id: '3p-weekly', window: 'weekly', label: 'Weekly', remainingFraction: 0.15, resetTime: '2027-01-01T12:00:00Z' },
+        ],
+      },
+    ],
+    conversation: { conversationId: 'conv-1', modelName: 'Gemini 4 Neon (XHigh)', contextPct: 62.4, usedContext: 124800, maxContext: 200000, speedTokPerSec: 120.5 },
+    today: { costUsd: 4.5, tokens: 1200000, requests: 25 },
+  });
+
+  assert.equal(mockSnap.ok, true);
+  assert.equal(mockSnap.pools.length, 2);
+  assert.equal(mockSnap.pools[0].id, 'gemini');
+  assert.equal(mockSnap.pools[0].fiveHour.usedPct, 52);
+  assert.equal(mockSnap.pools[0].fiveHour.remainingPct, 48);
+  assert.equal(mockSnap.pools[0].fiveHour.resetInHuman, '2h 30m');
+
+  // Auto pool infers Gemini -> 52% used >= 50% maxUsedPct => STOP!
+  const b1 = evaluateUsageBudget(mockSnap, { pool: 'auto', window: '5h', maxUsedPct: 50 });
+  assert.equal(b1.shouldStop, true);
+  assert.equal(b1.status, 'limit_reached');
+  assert.match(b1.reason, /STOP: Gemini Models 5-Hour reached 52% used/);
+
+  // Weekly pool for Gemini is 28% used (72% remaining) -> OK under 50% maxUsed
+  const b2 = evaluateUsageBudget(mockSnap, { pool: 'gemini', window: 'weekly', maxUsedPct: 50 });
+  assert.equal(b2.shouldStop, false);
+  assert.equal(b2.status, 'within_budget');
+
+  // Claude/3p weekly is 15% remaining <= 20% minRemaining -> STOP!
+  const b3 = evaluateUsageBudget(mockSnap, { pool: 'claude', window: 'weekly', minRemainingPct: 20 });
+  assert.equal(b3.shouldStop, true);
+  assert.equal(b3.triggered[0].poolId, '3p');
+
+  // Auto pool infers 3p when conversation runs on Claude
+  const claudeSnap = { ...mockSnap, conversation: { ...mockSnap.conversation, modelName: 'Claude Sonnet 4' } };
+  const b4 = evaluateUsageBudget(claudeSnap, { pool: 'auto', window: '5h', maxUsedPct: 50 });
+  assert.equal(b4.shouldStop, false);
+  assert.equal(b4.checks[0].poolId, '3p');
+
+  // Unavailable daemon returns clean status without crashing
+  const unavail = evaluateUsageBudget(normalizeUsageLimits({ quotas: [] }), { window: '5h', maxUsedPct: 50 });
+  assert.equal(unavail.shouldStop, false);
+  assert.equal(unavail.status, 'unavailable');
+
+  // Full MCP JSON-RPC flow: initialize -> tools/list -> tools/call
+  const initRes = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
+  assert.equal(initRes.result.serverInfo.name, 'agy-cockpit');
+  assert.equal(initRes.result.protocolVersion, '2025-03-26');
+
+  const listRes = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  assert.equal(listRes.result.tools.length, USAGE_LIMITS_TOOLS.length);
+  assert.deepEqual(listRes.result.tools.map(t => t.name), ['get_usage_limits', 'check_usage_budget']);
+
+  const callGet = await handleMcpJsonRpc(
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_usage_limits', arguments: {} } },
+    { readLimitsImpl: async () => mockSnap },
+  );
+  assert.equal(callGet.result.isError, false);
+  assert.equal(JSON.parse(callGet.result.content[0].text).pools[0].fiveHour.remainingPct, 48);
+
+  const callCheck = await handleMcpJsonRpc(
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'check_usage_budget', arguments: { window: '5h', max_used_pct: 50 } } },
+    { readLimitsImpl: async () => mockSnap },
+  );
+  const verdict = JSON.parse(callCheck.result.content[0].text);
+  assert.equal(verdict.shouldStop, true);
+  assert.equal(verdict.status, 'limit_reached');
+
+  // Notification returns null
+  assert.equal(await handleMcpJsonRpc({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
 });

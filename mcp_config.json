@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agy-cockpit": {
+      "command": "agy-node",
+      "type": "stdio",
+      "args": [
+        "mcp/usage_limits_mcp.mjs"
+      ]
+    }
+  }
+}

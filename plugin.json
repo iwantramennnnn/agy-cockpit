@@ -2,7 +2,7 @@
   "name": "agy-cockpit",
   "displayName": "AGY Cockpit",
   "version": "1.0.0",
-  "description": "Ultra-fast, zero-dependency, English-native productivity suite for Google Antigravity Desktop: on-demand Monitor dashboard (cost, tokens, tok/s, TTFT, call logs), floating Model Effort & 2x Orchestrator slider bar, subagent-safe Auto-Compact with quota dock, live Thought Process & Tool Heartbeat, red Action Needed sidebar triage & Archive-button guard, and optional macOS No-TUN proxy launcher with safety net.",
+  "description": "Ultra-fast, zero-dependency, English-native productivity suite for Google Antigravity Desktop: on-demand Monitor dashboard (cost, tokens, tok/s, TTFT, call logs), floating Model Effort & 2x Orchestrator slider bar, subagent-safe Auto-Compact with quota dock, model-readable Usage Limits MCP tools & budget guard skill, live Thought Process & Tool Heartbeat, red Action Needed sidebar triage & Archive-button guard, and optional macOS No-TUN proxy launcher.",
   "author": {
     "name": "iwantramennnnn",
     "url": "https://github.com/iwantramennnnn"

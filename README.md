@@ -76,10 +76,14 @@ Route Antigravity and `language_server` through your macOS System Proxy (`scutil
    - Automatically highlights waiting chats (`attention-dot`) in crimson red instead of standard unread blue.
    - Right-click any sidebar chat (or open its `...` menu) to toggle **Action Needed** manually — persists across clicks and restarts until you click **Clear Action Needed**.
    - Optional **Hide chat archive button** toggle removes the hover quick-archive icon on chat rows while preserving **Archive** inside the `...` menu.
-6. **Optional macOS No-TUN Proxy Launcher & Safety Net:**
-   - Auto-detects macOS System Proxy (`scutil --proxy`) or local HTTP/Mixed ports with zero TUN required.
+6. **Model-Readable Usage Limits & Quota Budget Guard (MCP + Skill + CLI):**
+   - Ships a zero-dependency local MCP server (`agy-cockpit`: `get_usage_limits`, `check_usage_budget`) and the `agy-cockpit-usage-limits` skill so models can read live 5-hour & weekly quota directly from Antigravity's daemon.
+   - Enables natural budget rules like *"stop using limits at 50% of 5-hour limit"* or *"pause if weekly quota drops below 20% remaining"* — works in main conversations, `/goal` runs, and subagents (with CLI fallback `usage_limits.mjs`).
+7. **Optional macOS No-TUN Proxy Launcher & Safety Net:**
+   - Auto-detects macOS System Proxy (`scutil --proxy`) or local HTTP/Mixed/SOCKS ports with zero TUN required.
    - Builds `~/Applications/Antigravity (No-TUN).app` (plus optional Desktop copy) with a 10-resolution Retina `AppIcon.icns` while delegating execution to the untouched, Apple-signed `/Applications/Antigravity.app` binary.
    - Displays a subtle `No-TUN` / `Direct` status chip beside `Settings` and a prominent safety-net banner if opened directly while No-TUN is enabled, with 1-click **Relaunch in No-TUN** or **Keep direct**.
+   - Note: In Antigravity `v2.42.0`, Google Workspace plugin CLIs (`gcalendar`, `gmail`, `gdrive`) pass through Antigravity's signed `sandboxproxy` tunnel, which may dial `www.googleapis.com` directly when TUN is off; enable TUN briefly if a Workspace plugin CLI hits a 502 timeout.
 
 ---
 
@@ -117,7 +121,7 @@ Then in **Google Antigravity Desktop**:
 
 ## Testing & Verification
 
-Run the zero-dependency unit test suite (11 tests covering bundle compilation, zero-CJK/zero-emoji guardrails, settings sanitization, incremental SQLite parity, 4-layer Auto-Compact guards, CDP relaunch scripts, and No-TUN icon/script validation):
+Run the zero-dependency unit test suite (13 tests covering bundle compilation, zero-CJK/zero-emoji guardrails, settings sanitization, incremental SQLite parity, terminated/long-horizon activity state, 4-layer Auto-Compact guards, CDP relaunch scripts, No-TUN icon/script validation, and Usage Limits MCP tools):
 
 ```bash
 node --test ~/.gemini/config/plugins/agy-cockpit/sidecars/cockpit_hub/cockpit.test.mjs
