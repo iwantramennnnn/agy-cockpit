@@ -280,7 +280,8 @@ const compactRuntimeSource = src => src
   .map(l => l.trim())
   .filter(l => l && !l.startsWith('//') && !/^\/\*.*\*\/$/.test(l))
   .join('\n')
-  .replace(/>\n</g, '><');
+  .replace(/>\n</g, '><')
+  .replace(/;\n(const|let|if|return|for)\b/g, ';$1');
 
 export function getCompiledRuntimeBundle(owner = INSTANCE_TS) {
   const now = Date.now();

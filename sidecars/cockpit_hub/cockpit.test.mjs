@@ -511,11 +511,13 @@ test('No-TUN shell scripts pass bash -n, bundle generates distinct AppIcon.icns,
     }
 
     let curSettings = { ...DEFAULT_SETTINGS, noTunEnabled: false };
+    let fakeTunActive = false;
     const bridge = createNoTunBridge({
       configDir: cfgDir,
       appsDir,
       desktopDir,
       getSettings: () => curSettings,
+      detectTunImpl: () => (fakeTunActive ? { active: true, adapters: [{ name: 'utun6', address: '198.18.0.1' }] } : { active: false, adapters: [] }),
     });
 
     // When disabled, safety net stays quiet
@@ -533,9 +535,23 @@ test('No-TUN shell scripts pass bash -n, bundle generates distinct AppIcon.icns,
     const icnsBuf = readFileSync(join(appPath, 'Contents', 'Resources', 'AppIcon.icns'));
     assert.equal(icnsBuf.slice(0, 4).toString('ascii'), 'icns');
 
-    // Safety net fires if No-TUN is enabled while running process lacks HTTPS_PROXY
+    // Safety net fires when TUN is OFF and running process lacks HTTPS_PROXY
     const expectedNeeds = !detectRunningProcessProxy().injected;
     assert.equal(bridge.getSafetyNetSignal().needsRelaunch, expectedNeeds);
+
+    // When TUN is ON, safety net stays quiet (no false-alarm relaunch loop!)
+    fakeTunActive = true;
+    assert.equal(bridge.getSafetyNetSignal().needsRelaunch, false);
+    assert.equal(bridge.getSafetyNetSignal().tunActive, true);
+    fakeTunActive = false;
+
+    // Preflight guard refuses to kill/relaunch Antigravity if no local proxy port is reachable
+    curSettings = { ...curSettings, noTunSource: 'manual', noTunProxyUrl: 'http://127.0.0.1:19' };
+    const blockedRelaunch = await bridge.scheduleRelaunch('notun');
+    assert.equal(blockedRelaunch.ok, false);
+    assert.equal(blockedRelaunch.noProxy, true);
+    assert.match(blockedRelaunch.message, /System Proxy/i);
+    curSettings = { ...curSettings, noTunSource: 'auto', noTunProxyUrl: '' };
 
     // Cached repeat getStatus returns identical reference in <1ms
     const st1 = await bridge.getStatus({ force: true });

@@ -2218,14 +2218,15 @@ export function installCockpitRuntime(
     if (!shouldShow) { disposeNoTunAlert(); return; }
 
     const dark = isDarkTheme();
-    const tk = dark ? 'd' : 'l';
+    const proxyMissing = nt?.proxyAlive === false;
+    const tk = `${dark ? 'd' : 'l'}:${proxyMissing ? 0 : 1}`;
     if (noTunAlertHost && noTunAlertHost.isConnected && tk === noTunAlertThemeKey) return;
 
     disposeNoTunAlert();
     noTunAlertThemeKey = tk;
     noTunAlertHost = document.createElement('div');
     noTunAlertHost.id = 'agy-cockpit-notun-alert';
-    noTunAlertHost.style.cssText = 'position:fixed;top:52px;right:16px;z-index:2147483644;width:344px;max-width:calc(100vw - 32px);pointer-events:auto;';
+    noTunAlertHost.style.cssText = 'position:fixed;top:48px;left:50%;transform:translateX(-50%);z-index:2147483644;width:344px;max-width:calc(100vw - 32px);pointer-events:auto;';
     const sh = noTunAlertHost.attachShadow({ mode: 'open' });
     sh.innerHTML = `
       <style>
@@ -2260,21 +2261,17 @@ export function installCockpitRuntime(
       </style>
       <div class="box" role="alert">
         <div class="hd">
-          <span class="hl">${svgIcon('alert', 14)}<span>No-TUN proxy inactive</span></span>
-          <button type="button" class="xbtn" id="ntClose" aria-label="Keep direct for this session" title="Keep direct">${svgIcon('close', 12)}</button>
+          <span class="hl">${svgIcon('alert', 14)}<span>${proxyMissing ? 'No System Proxy detected' : 'No-TUN proxy inactive'}</span></span>
+          <button type="button" class="xbtn" id="ntClose" aria-label="Keep direct" title="Keep direct">${svgIcon('close', 12)}</button>
         </div>
-        <p class="desc">Opened directly without your local proxy. Relaunch in No-TUN mode so API calls route through your proxy while TUN is off.</p>
+        <p class="desc">${proxyMissing ? 'Enable System Proxy in your proxy app first, then relaunch in No-TUN.' : 'Opened directly without your local proxy. Relaunch in No-TUN while TUN is off.'}</p>
         <div class="acts">
           <button type="button" class="btn pri" id="ntRelaunch">Relaunch in No-TUN</button>
           <button type="button" class="btn" id="ntKeep">Keep direct</button>
         </div>
       </div>
     `;
-    const dismiss = () => {
-      noTunAlertDismissed = true;
-      disposeNoTunAlert();
-      showToast('Keeping direct connection for this session');
-    };
+    const dismiss = () => { noTunAlertDismissed = true; disposeNoTunAlert(); showToast('Keeping direct connection'); };
     sh.getElementById('ntClose').onclick = dismiss;
     sh.getElementById('ntKeep').onclick = dismiss;
     sh.getElementById('ntRelaunch').onclick = async () => {
@@ -2282,7 +2279,7 @@ export function installCockpitRuntime(
       btn.textContent = 'Relaunching…';
       btn.disabled = true;
       const res = await invokeSidecarAsync({ action: 'relaunchNoTun' }, 5000);
-      showToast(res?.message || (res?.ok ? 'Relaunching in No-TUN mode…' : 'Could not schedule relaunch'), !res?.ok);
+      showToast(res?.message || (res?.ok ? 'Relaunching…' : 'Could not relaunch'), !res?.ok);
       if (!res?.ok) { btn.textContent = 'Relaunch in No-TUN'; btn.disabled = false; }
     };
     document.documentElement.appendChild(noTunAlertHost);
@@ -2303,8 +2300,9 @@ export function installCockpitRuntime(
   const syncNoTunFooterChip = () => {
     const nt = live?.noTun;
     const active = Boolean(nt?.proxyInjected);
-    const warn = Boolean(!active && nt?.needsRelaunch);
-    if (disposed || (!active && !warn)) { disposeNoTunChip(); return; }
+    const tunOn = Boolean(!active && nt?.enabled && nt?.tunActive);
+    const warn = Boolean(!active && !tunOn && nt?.needsRelaunch);
+    if (disposed || (!active && !tunOn && !warn)) { disposeNoTunChip(); return; }
 
     const settingsBtn = document.querySelector('button[data-testid="settings-button"]');
     const footerWrap = settingsBtn?.parentElement;
@@ -2353,6 +2351,8 @@ export function installCockpitRuntime(
         const cur = live?.noTun;
         if (cur?.proxyInjected) {
           showToast(`No-TUN active via ${cur.proxyUrl || 'local proxy'}`);
+        } else if (cur?.tunActive) {
+          showToast('TUN mode active (enable System Proxy to switch to No-TUN)');
         } else if (cur?.needsRelaunch) {
           noTunAlertDismissed = false;
           syncNoTunAlert();
@@ -2360,10 +2360,12 @@ export function installCockpitRuntime(
       };
     }
     noTunChipRefs.btn.classList.toggle('warn', warn);
-    noTunChipRefs.lbl.textContent = active ? 'No-TUN' : 'Direct';
+    noTunChipRefs.lbl.textContent = active ? 'No-TUN' : tunOn ? 'TUN' : 'Direct';
     noTunChipRefs.btn.title = active
       ? `No-TUN proxy active (${nt.proxyUrl || 'local proxy'})`
-      : 'Opened directly without No-TUN proxy — click to relaunch';
+      : tunOn
+        ? 'TUN mode active — turn on System Proxy and relaunch to use No-TUN'
+        : 'Opened directly without No-TUN proxy — click to relaunch';
   };
 
   // ---------------- Sidebar Enhancements: Action Needed & Hide Archive ----------------

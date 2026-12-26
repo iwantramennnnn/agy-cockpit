@@ -754,6 +754,7 @@ export function createNoTunBridge({
   desktopDir = join(homedir(), 'Desktop'),
   execFileImpl = execFileAsync,
   spawnImpl = spawn,
+  detectTunImpl = detectActiveTunAdapter,
 } = {}) {
   const runningProxy = detectRunningProcessProxy();
   let cachedStatus = null;
@@ -815,12 +816,12 @@ export function createNoTunBridge({
     const osProxy = await readMacSystemProxy(execFileImpl);
     const listening = await scanListeningProxies(osProxy);
     const effective = await resolveEffective(settings, osProxy, listening);
-    const tun = detectActiveTunAdapter();
+    const tun = detectTunImpl();
     const appPath = join(appsDir, NOTUN_APP_NAME);
     const desktopAppPath = join(desktopDir, NOTUN_APP_NAME);
     const cliPath = join(getNoTunDir(configDir), 'agy-proxy.sh');
     const enabled = Boolean(settings.noTunEnabled);
-    const needsRelaunch = enabled && !runningProxy.injected;
+    const needsRelaunch = enabled && !runningProxy.injected && !tun.active;
 
     cachedStatus = {
       platform: process.platform,
@@ -833,6 +834,8 @@ export function createNoTunBridge({
       listening,
       effectiveProxy: effective,
       tun,
+      tunActive: Boolean(tun.active),
+      canRelaunchNoTun: Boolean(effective.alive),
       running: runningProxy,
       needsRelaunch,
       appInstalled: existsSync(appPath),
@@ -850,11 +853,15 @@ export function createNoTunBridge({
   function getSafetyNetSignal() {
     const settings = getSettings?.() || {};
     const enabled = Boolean(settings.noTunEnabled);
+    const tunActive = Boolean(detectTunImpl().active);
+    const proxyAlive = cachedStatus ? Boolean(cachedStatus.effectiveProxy?.alive) : null;
     return {
       enabled,
       proxyInjected: runningProxy.injected,
       proxyUrl: runningProxy.proxyUrl,
-      needsRelaunch: enabled && !runningProxy.injected,
+      tunActive,
+      proxyAlive,
+      needsRelaunch: enabled && !runningProxy.injected && !tunActive,
     };
   }
 
@@ -897,6 +904,15 @@ export function createNoTunBridge({
       return { ok: false, error: 'macOS relaunch helper is only supported on darwin.' };
     }
     const settings = getSettings?.() || {};
+    if (mode === 'notun') {
+      const st = await getStatus({ force: true });
+      if (!st.effectiveProxy?.alive) {
+        const message = st.tun?.active
+          ? 'TUN mode is active and System Proxy is off. Turn System Proxy ON (and TUN OFF) in your proxy app, then click Relaunch No-TUN.'
+          : 'No local HTTP proxy detected. Turn System Proxy ON in your proxy app (or set a Manual port), then click Relaunch No-TUN.';
+        return { ok: false, noProxy: true, message, error: message };
+      }
+    }
     const nextSettings = mode === 'notun' ? { ...settings, noTunEnabled: true } : settings;
     const files = writeLauncherFiles(nextSettings);
     let appPath = '';

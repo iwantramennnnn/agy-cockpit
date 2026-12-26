@@ -66,16 +66,17 @@ export function createSidecarHtml() {
   }
   * { box-sizing: border-box; }
   *:focus-visible { outline: 2px solid var(--ck-accent); outline-offset: 1px; }
+  html, body { width: 100%; max-width: 100%; overflow-x: hidden; }
   body {
-    margin: 0; padding: 14px; background: var(--ck-bg); color: var(--ck-fg);
+    margin: 0; padding: 12px; background: var(--ck-bg); color: var(--ck-fg);
     font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", system-ui, sans-serif;
     font-size: 12.5px; line-height: 1.45;
   }
-  .hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 12px; border-bottom: 1px solid var(--ck-bd-sub); margin-bottom: 12px; }
-  .title { font-size: 14px; font-weight: 650; display: inline-flex; align-items: center; gap: 7px; letter-spacing: -0.01em; }
+  .hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 12px; border-bottom: 1px solid var(--ck-bd-sub); margin-bottom: 12px; min-width: 0; }
+  .title { font-size: 14px; font-weight: 650; display: inline-flex; align-items: center; gap: 7px; letter-spacing: -0.01em; min-width: 0; }
   .ver { font-size: 11px; font-weight: 500; color: var(--ck-fg-muted); }
   .status {
-    display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 500; flex-shrink: 0;
     padding: 2px 7px; border-radius: 4px; border: 1px solid var(--ck-bd-sub); background: var(--ck-well); color: var(--ck-fg-muted);
   }
   .sdot { width: 6px; height: 6px; border-radius: 50%; background: var(--ck-fg-muted); }
@@ -93,22 +94,22 @@ export function createSidecarHtml() {
   .warn-btn:hover { background: #fbbf24; border-color: #d97706; color: #0f172a; }
   .inline-code { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace; font-size: 10.5px; padding: 1px 4px; border-radius: 3px; background: var(--ck-well); color: var(--ck-fg-sec); }
   .link-btn { height: 20px; padding: 0 6px; font-size: 10.5px; border-radius: 3px; }
-  .sec-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
-  .sec-top .sec-h { margin-bottom: 0; }
-  .seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 5px; background: var(--ck-well); border: 1px solid var(--ck-bd-sub); }
+  .sec-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; min-width: 0; }
+  .sec-top .sec-h { margin-bottom: 0; min-width: 0; flex-wrap: wrap; }
+  .seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 5px; background: var(--ck-well); border: 1px solid var(--ck-bd-sub); flex-shrink: 0; }
   .sbtn { height: 22px; padding: 0 8px; border: 0; background: transparent; color: var(--ck-fg-muted); border-radius: 3px; font-size: 11px; font-weight: 500; }
   .sbtn:hover { background: transparent; color: var(--ck-fg); border-color: transparent; }
   .sbtn.on { background: var(--ck-surface); color: var(--ck-fg); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.16); }
-  .inp-row { display: flex; gap: 6px; margin-top: 7px; }
+  .inp-row { display: flex; gap: 6px; margin-top: 7px; min-width: 0; }
   .inp {
     flex: 1; min-width: 0; height: 27px; padding: 0 8px; border-radius: 4px; border: 1px solid var(--ck-bd);
     background: var(--ck-bg); color: var(--ck-fg); font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace; font-size: 11px;
   }
   .nt-meta { border-top: 1px solid var(--ck-bd-sub); border-bottom: 1px solid var(--ck-bd-sub); margin: 8px -12px; padding: 7px 12px; display: flex; flex-direction: column; gap: 4px; }
-  .nt-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11px; }
+  .nt-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11px; min-width: 0; }
   .nt-k { color: var(--ck-fg-muted); flex-shrink: 0; }
-  .nt-v { color: var(--ck-fg-sec); font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .nt-sub { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+  .nt-v { color: var(--ck-fg-sec); font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; min-width: 0; text-align: right; }
+  .nt-sub { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; flex-wrap: wrap; min-width: 0; }
   .msg.err { color: var(--ck-err); }
   .msg.warn { color: var(--ck-warn); }
   .code {
@@ -117,13 +118,15 @@ export function createSidecarHtml() {
     color: var(--ck-fg-sec); word-break: break-all; margin-bottom: 8px;
   }
   .sec-h { font-size: 12px; font-weight: 600; color: var(--ck-fg); margin-bottom: 8px; }
-  .kstrip { display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid var(--ck-bd-sub); border-bottom: 1px solid var(--ck-bd-sub); margin: 0 -12px 9px; }
-  .kbox { padding: 8px 12px; border-right: 1px solid var(--ck-bd-sub); }
+  .kstrip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 1px solid var(--ck-bd-sub); border-bottom: 1px solid var(--ck-bd-sub); margin: 0 -12px 9px; }
+  .kbox { padding: 8px 10px; border-right: 1px solid var(--ck-bd-sub); min-width: 0; }
   .kbox:last-child { border-right: 0; }
   .kl { font-size: 10.5px; color: var(--ck-fg-muted); }
-  .kv { font-size: 15px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+  .kv { font-size: 14px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .qrow { margin-top: 8px; }
-  .qtop { display: flex; justify-content: space-between; font-size: 11px; margin-bottom: 3px; color: var(--ck-fg-sec); }
+  .qtop { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; margin-bottom: 3px; color: var(--ck-fg-sec); min-width: 0; }
+  .qtop > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .qtop > span:last-child { flex-shrink: 0; }
   .qpct { font-weight: 600; color: var(--ck-fg); font-variant-numeric: tabular-nums; }
   .bar { height: 3px; border-radius: 1.5px; background: var(--ck-bd); overflow: hidden; }
   .fill { height: 100%; border-radius: 1.5px; transition: width 160ms var(--ck-ease); }
@@ -140,7 +143,8 @@ export function createSidecarHtml() {
   button.primary { background: var(--ck-accent-btn); border-color: var(--ck-accent-btn); color: #ffffff; font-weight: 600; }
   button.primary:hover { background: var(--ck-accent-btn-hover); border-color: var(--ck-accent-btn-hover); color: #ffffff; }
 
-  .tog { display: flex; align-items: center; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--ck-bd-sub); gap: 12px; }
+  .tog { display: flex; align-items: center; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--ck-bd-sub); gap: 10px; min-width: 0; }
+  .tog > div { min-width: 0; }
   .tog:first-of-type { padding-top: 2px; }
   .tog:last-child { border-bottom: 0; padding-bottom: 0; }
   .tlbl { font-weight: 550; font-size: 12px; color: var(--ck-fg); }
@@ -191,9 +195,9 @@ export function createSidecarHtml() {
   <div class="sec banner hide" id="noTunAlert" role="alert">
     <div class="banner-hd">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2L14.5 13.5H1.5L8 2.2z"/><path d="M8 6.2v3.3"/><circle cx="8" cy="11.6" r="0.6" fill="currentColor"/></svg>
-      <span>Running without No-TUN proxy</span>
+      <span id="noTunAlertTitle">Running without No-TUN proxy</span>
     </div>
-    <p>Opened directly without your local proxy. Relaunch in No-TUN mode so API calls route through your proxy while TUN is off.</p>
+    <p id="noTunAlertDesc">Opened directly without your local proxy. Relaunch in No-TUN mode so API calls route through your proxy while TUN is off.</p>
     <div class="btns">
       <button type="button" class="warn-btn" id="alertRelaunchNoTunBtn">Relaunch in No-TUN</button>
       <button type="button" id="alertKeepDirectBtn">Keep direct</button>
@@ -369,14 +373,29 @@ export function createSidecarScript() {
     if (nt.supported === false) { card.classList.add('hide'); return; }
     card.classList.remove('hide');
 
+    const eff = nt.effectiveProxy || {};
+    const tunOn = Boolean(nt.tun?.active);
     const alertEl = qs('#noTunAlert');
     alertEl.classList.toggle('hide', !(nt.needsRelaunch && !dismissedNoTunAlert));
+    if (nt.needsRelaunch && !eff.alive) {
+      qs('#noTunAlertTitle').textContent = 'No local System Proxy detected';
+      qs('#noTunAlertDesc').textContent = 'TUN is off and no local HTTP proxy is listening. Enable System Proxy in your proxy app (or set a Manual port), then click Relaunch in No-TUN.';
+    } else {
+      qs('#noTunAlertTitle').textContent = 'Running without No-TUN proxy';
+      qs('#noTunAlertDesc').textContent = 'Opened directly without your local proxy. Relaunch in No-TUN mode so API calls route through your proxy while TUN is off.';
+    }
 
     const badge = qs('#noTunBadge');
     const bTxt = qs('#noTunBadgeTxt');
     if (nt.running?.injected) {
       badge.className = 'status ok';
       bTxt.textContent = 'Active';
+    } else if (nt.enabled && tunOn) {
+      badge.className = 'status ok';
+      bTxt.textContent = 'TUN active';
+    } else if (nt.enabled && !eff.alive) {
+      badge.className = 'status warn';
+      bTxt.textContent = 'Proxy offline';
     } else if (nt.enabled) {
       badge.className = 'status warn';
       bTxt.textContent = 'Relaunch needed';
@@ -388,11 +407,12 @@ export function createSidecarScript() {
     qs('#noTunToggle').checked = Boolean(nt.enabled);
     qs('#ntConfigWrap').classList.toggle('hide', !nt.enabled);
 
-    const eff = nt.effectiveProxy || {};
     let detTxt = 'None detected';
     if (eff.url && eff.alive) {
       const srcLabel = eff.source === 'system' ? 'System' : eff.source === 'manual' ? 'Manual' : 'Detected';
       detTxt = eff.url + ' (' + srcLabel + ')';
+    } else if (tunOn) {
+      detTxt = 'System Proxy off (TUN active)';
     } else if (nt.osProxy?.pacEnabled) {
       detTxt = 'PAC-only (enable HTTP System Proxy or enter port)';
     } else if (eff.url) {
@@ -403,7 +423,7 @@ export function createSidecarScript() {
       ? (nt.desktopAppInstalled ? '~/Applications + Desktop' : '~/Applications')
       : 'Off (stock app only)';
     qs('#ntRevealBtn').classList.toggle('hide', !nt.appInstalled);
-    qs('#ntRelaunchBtn').classList.toggle('primary', Boolean(nt.needsRelaunch));
+    qs('#ntRelaunchBtn').classList.toggle('primary', Boolean(nt.needsRelaunch && eff.alive));
 
     const isManual = nt.source === 'manual';
     qs('#ntSrcAuto').classList.toggle('on', !isManual);
