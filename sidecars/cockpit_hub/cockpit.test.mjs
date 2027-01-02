@@ -34,9 +34,14 @@ import { createSidecarHtml, createSidecarScript } from './sidecar_ui.mjs';
 import {
   computeDecodeSpeed,
   createTelemetryEngine,
+  decideQuotaRefresh,
   estimateRequestCostUsd,
   formatToolStepLabel,
+  hasDueQuotaReset,
   parseQuotaGroups,
+  QUOTA_ACTIVE_FORCE_MS,
+  QUOTA_IDLE_FORCE_MS,
+  QUOTA_LOCAL_TTL_MS,
 } from './telemetry.mjs';
 
 import {
@@ -231,6 +236,83 @@ test('parseQuotaGroups & formatToolStepLabel produce clean English labels', () =
 
   const cost = estimateRequestCostUsd({ modelDisplayName: 'Gemini 4 Neon', uncachedIn: 100_000, cachedIn: 900_000, totalOut: 10_000 });
   assert.ok(cost.totalUsd > 0 && cost.savedUsd > 0);
+});
+
+test('Quota forceRefresh stays live after turns, throttles while idle, triggers on reset due, and falls back to {}', async () => {
+  const t0 = Date.parse('2027-01-02T08:00:00Z');
+  assert.deepEqual(decideQuotaRefresh({ force: false, now: t0, hasCache: false }), { shouldFetch: true, forceRefresh: true });
+  assert.deepEqual(
+    decideQuotaRefresh({ force: false, now: t0 + 5_000, fetchedAt: t0, lastForceAt: t0, hasCache: true, activityChanged: true }),
+    { shouldFetch: false, forceRefresh: false },
+  );
+  assert.deepEqual(
+    decideQuotaRefresh({ force: false, now: t0 + QUOTA_LOCAL_TTL_MS, fetchedAt: t0, lastForceAt: t0, hasCache: true, activityChanged: false }),
+    { shouldFetch: true, forceRefresh: false },
+  );
+  assert.deepEqual(
+    decideQuotaRefresh({ force: false, now: t0 + QUOTA_ACTIVE_FORCE_MS, fetchedAt: t0 + QUOTA_LOCAL_TTL_MS, lastForceAt: t0, hasCache: true, activityChanged: true }),
+    { shouldFetch: true, forceRefresh: true },
+  );
+  assert.deepEqual(
+    decideQuotaRefresh({ force: false, now: t0 + QUOTA_ACTIVE_FORCE_MS, fetchedAt: t0 + QUOTA_LOCAL_TTL_MS, lastForceAt: t0, hasCache: true, activityChanged: false }),
+    { shouldFetch: false, forceRefresh: false },
+  );
+  assert.deepEqual(
+    decideQuotaRefresh({ force: false, now: t0 + QUOTA_IDLE_FORCE_MS, fetchedAt: t0 + QUOTA_IDLE_FORCE_MS - 5_000, lastForceAt: t0, hasCache: true, activityChanged: false }),
+    { shouldFetch: true, forceRefresh: true },
+  );
+  assert.deepEqual(
+    decideQuotaRefresh({ force: false, now: t0 + 16_000, fetchedAt: t0 + 10_000, lastForceAt: t0, hasCache: true, activityChanged: false, resetDue: true }),
+    { shouldFetch: true, forceRefresh: true },
+  );
+  assert.equal(hasDueQuotaReset([{ windows: [{ resetTime: '2027-01-02T07:59:59Z' }] }], t0), true);
+  assert.equal(hasDueQuotaReset([{ windows: [{ resetTime: '2027-01-02T09:00:00Z' }] }], t0), false);
+
+  // Live fetchQuota fallback test: if forceRefresh returns 400, seamlessly retries {}
+  const dir = mkdtempSync(join(tmpdir(), 'cockpit-quota-'));
+  try {
+    writeFileSync(join(dir, 'hub_1.json'), JSON.stringify({ httpPort: 55555, csrfToken: 'tok' }));
+    const bodies = [];
+    let fakeNow = t0;
+    const engine = createTelemetryEngine({
+      conversationDirs: [],
+      daemonDirs: [dir],
+      enableFsWatch: false,
+      nowImpl: () => fakeNow,
+      fetchImpl: async (_url, opts) => {
+        bodies.push(opts.body);
+        if (opts.body.includes('forceRefresh') && bodies.length === 1) {
+          return { ok: false, status: 400 };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.58, resetTime: '2027-01-02T09:00:00Z' }] }],
+          }),
+        };
+      },
+    });
+    const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+    const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+    delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    try {
+      const g1 = await engine.fetchQuota({ force: false });
+      assert.equal(g1[0].windows[0].remainingFraction, 0.58);
+      assert.deepEqual(bodies, ['{"forceRefresh":true}', '{}']);
+      // Subsequent explicit force:true sends forceRefresh:true and succeeds on first try
+      fakeNow += 5_000;
+      const g2 = await engine.fetchQuota({ force: true });
+      assert.equal(g2[0].windows[0].remainingFraction, 0.58);
+      assert.equal(bodies[2], '{"forceRefresh":true}');
+    } finally {
+      if (prevAddr !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+      if (prevCsrf !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+      engine.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ---------------- 4. Incremental SQLite Engine Correctness & Speed ----------------

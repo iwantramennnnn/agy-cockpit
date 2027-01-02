@@ -132,7 +132,7 @@ Then in **Google Antigravity Desktop**:
 
 ## Testing & Verification
 
-Run the zero-dependency unit test suite (14 tests covering bundle compilation, zero-CJK/zero-emoji guardrails, settings sanitization, incremental SQLite parity, terminated/long-horizon activity state, 4-layer Auto-Compact guards, CDP relaunch scripts, No-TUN icon/script validation, Usage Limits MCP tools, and Auto-Resume state transitions/dispatch):
+Run the zero-dependency unit test suite (15 tests covering bundle compilation, zero-CJK/zero-emoji guardrails, settings sanitization, smart `forceRefresh` quota sync, incremental SQLite parity, terminated/long-horizon activity state, 4-layer Auto-Compact guards, CDP relaunch scripts, No-TUN icon/script validation, Usage Limits MCP tools, and Auto-Resume state transitions/dispatch):
 
 ```bash
 node --test ~/.gemini/config/plugins/agy-cockpit/sidecars/cockpit_hub/cockpit.test.mjs

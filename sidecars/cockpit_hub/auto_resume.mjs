@@ -586,7 +586,7 @@ export function createAutoResumeEngine({
 
   const start = () => {
     if (timer) return;
-    timer = setInterval(() => { void tick({ forceQuota: true }); }, pollMs);
+    timer = setInterval(() => { void tick({ forceQuota: false }); }, pollMs);
     timer.unref?.();
     void tick({ forceQuota: false });
   };

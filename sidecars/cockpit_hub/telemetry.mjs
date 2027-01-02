@@ -542,12 +542,62 @@ function startOfTodayLocalMs(now = Date.now()) {
 const roundUsd = v => Math.round((Number(v) || 0) * 10000) / 10000;
 const roundSec = v => Math.round((Number(v) || 0) * 10) / 10;
 
+export const QUOTA_LOCAL_TTL_MS = 15_000;
+export const QUOTA_ACTIVE_FORCE_MS = 25_000;
+export const QUOTA_IDLE_FORCE_MS = 90_000;
+export const QUOTA_EXPLICIT_FORCE_MIN_MS = 3_000;
+export const QUOTA_RESET_DUE_FORCE_MS = 15_000;
+
+export function hasDueQuotaReset(groups, now = Date.now()) {
+  if (!Array.isArray(groups)) return false;
+  for (const g of groups) {
+    for (const w of Array.isArray(g?.windows) ? g.windows : []) {
+      if (!w?.resetTime) continue;
+      const ts = Date.parse(w.resetTime);
+      if (Number.isFinite(ts) && ts > 0 && now >= ts) return true;
+    }
+  }
+  return false;
+}
+
+export function decideQuotaRefresh({
+  force = false,
+  now = Date.now(),
+  fetchedAt = 0,
+  lastForceAt = 0,
+  hasCache = false,
+  activityChanged = false,
+  resetDue = false,
+} = {}) {
+  const sinceFetch = now - fetchedAt;
+  const sinceForce = now - lastForceAt;
+  if (!hasCache) return { shouldFetch: true, forceRefresh: true };
+  if (force) {
+    return { shouldFetch: true, forceRefresh: sinceForce >= QUOTA_EXPLICIT_FORCE_MIN_MS };
+  }
+  if (resetDue && sinceForce >= QUOTA_RESET_DUE_FORCE_MS) {
+    return { shouldFetch: true, forceRefresh: true };
+  }
+  if (activityChanged && sinceForce >= QUOTA_ACTIVE_FORCE_MS) {
+    return { shouldFetch: true, forceRefresh: true };
+  }
+  if (!activityChanged && sinceForce >= QUOTA_IDLE_FORCE_MS) {
+    return { shouldFetch: true, forceRefresh: true };
+  }
+  if (sinceFetch >= QUOTA_LOCAL_TTL_MS) {
+    return { shouldFetch: true, forceRefresh: false };
+  }
+  return { shouldFetch: false, forceRefresh: false };
+}
+
 // ---------------- Ultra-Fast O(delta) Incremental Telemetry Engine ----------------
 
 export function createTelemetryEngine({
   conversationDirs = getConversationDirs(),
   daemonDirs = [join(homedir(), '.gemini', 'antigravity', 'daemon')],
   enableFsWatch = true,
+  fetchImpl = loopbackFetch,
+  nowImpl = () => Date.now(),
 } = {}) {
   const dbCache = new Map();
   const resolvedDbByConvId = new Map();
@@ -556,7 +606,7 @@ export function createTelemetryEngine({
   let fsDirtyVersion = 1;
   let externalFsDirtyVersion = 1;
   let lastInspectedFile = '';
-  let quotaCache = { groups: [], fetchedAt: 0 };
+  let quotaCache = { groups: [], fetchedAt: 0, lastForceAt: 0, lastForceActivityVer: -1 };
   let convMetaCache = { map: new Map(), at: 0 };
   let dashboardMemo = { dirtyVer: -1, dayKey: '', at: 0, data: null };
   let todayByDb = new Map(); // dbPath -> { dayKey, costUsd, tokens, requests }
@@ -1623,27 +1673,46 @@ export function createTelemetryEngine({
   };
 
   const fetchQuota = async ({ force = false } = {}) => {
-    const now = Date.now();
-    if (!force && now - quotaCache.fetchedAt < 30_000 && quotaCache.groups.length) {
-      return quotaCache.groups;
-    }
+    const now = nowImpl();
+    const activityVer = todayLocalVer + fsDirtyVersion;
+    const hasCache = quotaCache.groups.length > 0;
+    const decision = decideQuotaRefresh({
+      force,
+      now,
+      fetchedAt: quotaCache.fetchedAt,
+      lastForceAt: quotaCache.lastForceAt,
+      hasCache,
+      activityChanged: activityVer !== quotaCache.lastForceActivityVer,
+      resetDue: hasDueQuotaReset(quotaCache.groups, now),
+    });
+    if (!decision.shouldFetch) return quotaCache.groups;
+
     const candidates = discoverDaemonEndpoints();
+    const payloads = decision.forceRefresh ? ['{"forceRefresh":true}', '{}'] : ['{}'];
     for (const c of candidates) {
-      try {
-        const res = await loopbackFetch(`${c.url}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': c.csrf },
-          body: '{}',
-          signal: AbortSignal.timeout(2500),
-        });
-        if (!res.ok) continue;
-        const data = await res.json();
-        const groups = parseQuotaGroups(data);
-        if (groups.length) {
-          quotaCache = { groups, fetchedAt: now };
-          return groups;
-        }
-      } catch {}
+      for (const body of payloads) {
+        try {
+          const res = await fetchImpl(`${c.url}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': c.csrf },
+            body,
+            signal: AbortSignal.timeout(3500),
+          });
+          if (!res.ok) continue;
+          const data = await res.json();
+          const groups = parseQuotaGroups(data);
+          if (groups.length) {
+            const didForce = body.includes('forceRefresh');
+            quotaCache = {
+              groups,
+              fetchedAt: now,
+              lastForceAt: didForce ? now : quotaCache.lastForceAt,
+              lastForceActivityVer: didForce ? activityVer : quotaCache.lastForceActivityVer,
+            };
+            return groups;
+          }
+        } catch {}
+      }
     }
     return quotaCache.groups;
   };
